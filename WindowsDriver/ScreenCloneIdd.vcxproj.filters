@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{12DDC3C0-0F2C-46D5-AD61-A0EAE8A28B9B}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{D7C861AB-F4FC-4037-B908-C95920726513}</UniqueIdentifier></Filter>
+    <Filter Include="Driver Files"><UniqueIdentifier>{9EA8A815-D070-4754-BF77-EC54A1122F87}</UniqueIdentifier></Filter>
+    <Filter Include="Resource Files"><UniqueIdentifier>{343E426B-2274-4758-A22D-F55DF8DA0DF1}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Driver.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Device.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SwapChainProcessor.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Driver.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="ScreenCloneIdd.inf"><Filter>Driver Files</Filter></Inf>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="ScreenCloneIdd.rc"><Filter>Resource Files</Filter></ResourceCompile>
+  </ItemGroup>
+</Project>
