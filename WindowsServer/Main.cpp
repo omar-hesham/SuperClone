@@ -1,49 +1,151 @@
 #include <iostream>
+#include <string>
 #include <thread>
 #include <atomic>
 #include <vector>
+#include <cstring>
 #include "CaptureManager.h"
-#include "NetworkServer.h"
 #include "Encoder.h"
+#include "Protocol.h"
+#include "Transport/AdbTransportManager.h"
+#include "Connection/ConnectionManager.h"
 
-std::atomic<bool> g_Running = true;
+using namespace superclone;
+
+static std::atomic<bool> g_Running = true;
+
+static BOOL WINAPI ConsoleHandler(DWORD signal) {
+    if (signal == CTRL_C_EVENT || signal == CTRL_CLOSE_EVENT) {
+        g_Running = false;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 int main(int argc, char* argv[]) {
-    std::cout << "SuperClone Server Starting..." << std::endl;
+    bool testPattern = false;
+    uint16_t wifiPort = 8081;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
+        else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
+    }
+
+    std::cout << "SuperClone Server starting..." << (testPattern ? " [test-pattern mode]" : "") << std::endl;
+    SetConsoleCtrlHandler(ConsoleHandler, TRUE);
+
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        std::cerr << "WSAStartup failed" << std::endl;
+        return -1;
+    }
+
+    ConnectionManager connectionMgr;
+    ConnectionManager::Config config;
+    config.wifiPort = wifiPort;
+
+    std::atomic<uint64_t> inputCount{ 0 };
+    if (!connectionMgr.Start(
+            config,
+            [&inputCount](const InputEvent& ev) {
+                // Input injection lands in M4; prove the channel works for now.
+                uint64_t n = ++inputCount;
+                if (ev.action != 2 /*MOVE*/ || n % 60 == 0) {
+                    std::cout << "[input] action=" << int(ev.action)
+                              << " x=" << ev.x << " y=" << ev.y
+                              << " p=" << ev.pressure << " (#" << n << ")" << std::endl;
+                }
+            },
+            [](const std::string& message) {
+                std::cout << "[conn] " << message << std::endl;
+            })) {
+        WSACleanup();
+        return -1;
+    }
+
+    AdbTransportManager adbMgr;
+    if (adbMgr.Initialize()) {
+        std::wcout << L"[adb] using " << adbMgr.AdbPath() << std::endl;
+        adbMgr.Start(8080 /*tablet-side port*/, connectionMgr.UsbPort(),
+            [](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
+                const char* name = "?";
+                switch (ev) {
+                case AdbTransportManager::DeviceEvent::AdbMissing:    name = "ADB-MISSING"; break;
+                case AdbTransportManager::DeviceEvent::Ready:         name = "USB-READY"; break;
+                case AdbTransportManager::DeviceEvent::Unauthorized:  name = "UNAUTHORIZED"; break;
+                case AdbTransportManager::DeviceEvent::Offline:       name = "OFFLINE"; break;
+                case AdbTransportManager::DeviceEvent::Lost:          name = "USB-LOST"; break;
+                case AdbTransportManager::DeviceEvent::ReverseFailed: name = "REVERSE-FAILED"; break;
+                }
+                std::cout << "[adb] " << name << (serial.empty() ? "" : " " + serial)
+                          << (detail.empty() ? "" : " - " + detail) << std::endl;
+            });
+    } else {
+        std::cout << "[adb] adb.exe not found - USB mode unavailable, Wi-Fi only. "
+                     "Set SUPERCLONE_ADB or install platform-tools." << std::endl;
+    }
 
     CaptureManager captureMgr;
-    if (!captureMgr.Initialize()) {
-        std::cerr << "Failed to initialize CaptureManager" << std::endl;
-        return -1;
-    }
-
-    NetworkServer server(8080);
-    if (!server.Start()) {
-        std::cerr << "Failed to start NetworkServer on port 8080" << std::endl;
-        return -1;
-    }
-
     Encoder encoder;
-    if (!encoder.Initialize(captureMgr.GetDevice(), 2200, 1440, 60)) {
-        std::cerr << "Failed to initialize Media Foundation Encoder" << std::endl;
-        return -1;
-    }
-
-    while (g_Running) {
-        ID3D11Texture2D* pFrame = nullptr;
-        if (captureMgr.CaptureFrame(&pFrame) && pFrame) {
-            std::vector<uint8_t> encodedData;
-            if (encoder.EncodeFrame(pFrame, encodedData)) {
-                if (!encodedData.empty()) {
-                    server.SendVideoData(encodedData);
-                }
-            }
-            pFrame->Release();
+    bool capturePipeline = false;
+    if (!testPattern) {
+        if (captureMgr.Initialize() &&
+            encoder.Initialize(captureMgr.GetDevice(), config.width, config.height, config.fps)) {
+            capturePipeline = true;
         } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
+            testPattern = true;
         }
     }
 
-    std::cout << "SuperClone Server Stopping..." << std::endl;
+    bool warnedStubEncoder = false;
+    uint32_t syntheticSeq = 0;
+    const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
+    auto nextFrame = std::chrono::steady_clock::now();
+
+    while (g_Running) {
+        if (!connectionMgr.HasActiveSession()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            nextFrame = std::chrono::steady_clock::now();
+            continue;
+        }
+
+        if (testPattern) {
+            // Synthetic transport-validation frames: the client counts them
+            // (FLAG_VIDEO_SYNTHETIC) instead of decoding.
+            std::vector<uint8_t> payload(2048, 0);
+            std::memcpy(payload.data(), "SCLNTEST", 8);
+            uint32_t seq = syntheticSeq++;
+            payload[8] = uint8_t(seq >> 24); payload[9] = uint8_t(seq >> 16);
+            payload[10] = uint8_t(seq >> 8); payload[11] = uint8_t(seq);
+
+            uint8_t flags = FLAG_VIDEO_SYNTHETIC;
+            if (connectionMgr.ConsumeKeyframeRequest()) flags |= FLAG_VIDEO_CONFIG;
+            connectionMgr.SendVideoFrame(payload.data(), payload.size(), flags);
+
+            nextFrame += frameInterval;
+            std::this_thread::sleep_until(nextFrame);
+        } else if (capturePipeline) {
+            ID3D11Texture2D* frame = nullptr;
+            if (captureMgr.CaptureFrame(&frame) && frame) {
+                std::vector<uint8_t> encoded;
+                if (encoder.EncodeFrame(frame, encoded) && !encoded.empty()) {
+                    uint8_t flags = connectionMgr.ConsumeKeyframeRequest() ? FLAG_VIDEO_CONFIG : 0;
+                    connectionMgr.SendVideoFrame(encoded.data(), encoded.size(), flags);
+                } else if (!warnedStubEncoder) {
+                    warnedStubEncoder = true;
+                    std::cout << "[video] encoder produced no data (stub) - run with --test-pattern "
+                                 "to exercise the transport until M3 lands" << std::endl;
+                }
+                frame->Release();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
+    std::cout << "SuperClone Server stopping..." << std::endl;
+    adbMgr.Stop();          // removes only our own reverse mapping
+    connectionMgr.Stop();
+    WSACleanup();
     return 0;
 }

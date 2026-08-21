@@ -1,0 +1,38 @@
+package com.superclone.client.protocol
+
+/**
+ * Wire format (all fields big-endian):
+ *   uint32 frameLen   (= 6 + payload size)
+ *   uint8  type
+ *   uint8  flags
+ *   uint32 seq
+ *   bytes  payload[frameLen - 6]
+ */
+object Protocol {
+    const val MAGIC = 0x53434C4E // "SCLN"
+    const val VER_MAJOR = 1
+    const val VER_MINOR = 0
+
+    const val MSG_HELLO = 0x01
+    const val MSG_HELLO_ACK = 0x02
+    const val MSG_REJECT = 0x03
+    const val MSG_VIDEO_FRAME = 0x10
+    const val MSG_INPUT_EVENT = 0x20
+    const val MSG_PING = 0x30
+    const val MSG_PONG = 0x31
+    const val MSG_DISCONNECT = 0x3F
+
+    const val FLAG_VIDEO_CONFIG = 0x01     // payload starts with SPS/PPS and contains an IDR
+    const val FLAG_VIDEO_SYNTHETIC = 0x80  // transport-test payload, do not decode
+
+    const val FRAME_HEADER_TAIL = 6
+    const val MAX_VIDEO_PAYLOAD = 8 * 1024 * 1024
+    const val MAX_CTRL_PAYLOAD = 64 * 1024
+
+    const val HELLO_SIZE = 16
+    const val HELLO_ACK_SIZE = 12
+    const val INPUT_SIZE = 14
+
+    const val CODEC_AVC = 1
+    const val ROLE_CLIENT = 1
+}

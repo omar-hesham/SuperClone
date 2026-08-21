@@ -2,49 +2,70 @@ package com.superclone.client
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 
 class VideoDecoder(private val surface: Surface, private val width: Int, private val height: Int) {
-    private val TAG = "SuperClone_Decoder"
+    private val tag = "SuperClone_Decoder"
     private var decoder: MediaCodec? = null
     private var isConfigured = false
+    private var seenKeyframe = false
 
     fun start() {
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                } catch (_: Exception) {
+                }
+            }
             decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             decoder?.configure(format, surface, null, 0)
             decoder?.start()
             isConfigured = true
-            Log.d(TAG, "Decoder started for $width x $height")
+            seenKeyframe = false
+            Log.d(tag, "Decoder started for $width x $height")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start decoder: ${e.message}")
+            Log.e(tag, "Failed to start decoder: ${e.message}")
             isConfigured = false
         }
     }
 
-    fun decodeFrame(nalUnit: ByteArray) {
-        if (!isConfigured || decoder == null) return
+    /**
+     * Feed one Annex-B access unit. isConfig marks a frame that begins with
+     * SPS/PPS and contains an IDR - the server sends one at every (re)connect;
+     * everything before the first such frame is undecodable and dropped.
+     */
+    fun decodeFrame(accessUnit: ByteArray, isConfig: Boolean) {
+        val codec = decoder ?: return
+        if (!isConfigured) return
+
+        if (!seenKeyframe) {
+            if (!isConfig) return // drop-until-keyframe
+            seenKeyframe = true
+        }
 
         try {
-            val inIndex = decoder!!.dequeueInputBuffer(10000)
+            val inIndex = codec.dequeueInputBuffer(10_000)
             if (inIndex >= 0) {
-                val buffer: ByteBuffer? = decoder!!.getInputBuffer(inIndex)
+                val buffer: ByteBuffer? = codec.getInputBuffer(inIndex)
                 buffer?.clear()
-                buffer?.put(nalUnit)
-                decoder!!.queueInputBuffer(inIndex, 0, nalUnit.size, System.currentTimeMillis(), 0)
+                buffer?.put(accessUnit)
+                val ptsUs = System.nanoTime() / 1000
+                codec.queueInputBuffer(inIndex, 0, accessUnit.size, ptsUs, 0)
             }
 
             val info = MediaCodec.BufferInfo()
-            var outIndex = decoder!!.dequeueOutputBuffer(info, 10000)
+            var outIndex = codec.dequeueOutputBuffer(info, 10_000)
             while (outIndex >= 0) {
-                decoder!!.releaseOutputBuffer(outIndex, true)
-                outIndex = decoder!!.dequeueOutputBuffer(info, 0)
+                codec.releaseOutputBuffer(outIndex, true)
+                outIndex = codec.dequeueOutputBuffer(info, 0)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error decoding frame: ${e.message}")
+            Log.e(tag, "Error decoding frame: ${e.message}")
         }
     }
 
@@ -54,7 +75,7 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
             decoder?.stop()
             decoder?.release()
         } catch (e: Exception) {
-            Log.e(TAG, "Error releasing decoder: ${e.message}")
+            Log.e(tag, "Error releasing decoder: ${e.message}")
         }
         decoder = null
     }

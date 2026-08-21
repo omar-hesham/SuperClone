@@ -1,0 +1,113 @@
+#pragma once
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <cstdint>
+#include <vector>
+#include <functional>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <memory>
+#include <string>
+
+namespace superclone {
+
+// Wire format (all fields big-endian):
+//   uint32 frameLen   (= 6 + payload size)
+//   uint8  type
+//   uint8  flags
+//   uint32 seq
+//   bytes  payload[frameLen - 6]
+enum MsgType : uint8_t {
+    MSG_HELLO       = 0x01,
+    MSG_HELLO_ACK   = 0x02,
+    MSG_REJECT      = 0x03,
+    MSG_VIDEO_FRAME = 0x10,
+    MSG_INPUT_EVENT = 0x20,
+    MSG_PING        = 0x30,
+    MSG_PONG        = 0x31,
+    MSG_DISCONNECT  = 0x3F,
+};
+
+// VIDEO_FRAME flags
+constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS and contains an IDR
+constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
+
+// REJECT reasons
+constexpr uint8_t REJECT_VERSION_MISMATCH = 1;
+constexpr uint8_t REJECT_BUSY             = 2;
+
+constexpr uint32_t FRAME_HEADER_TAIL = 6; // type + flags + seq, counted inside frameLen
+constexpr uint32_t MAX_VIDEO_PAYLOAD = 8 * 1024 * 1024;
+constexpr uint32_t MAX_CTRL_PAYLOAD  = 64 * 1024;
+constexpr uint32_t PROTO_MAGIC       = 0x53434C4E; // "SCLN"
+constexpr uint8_t  PROTO_VER_MAJOR   = 1;
+constexpr uint8_t  PROTO_VER_MINOR   = 0;
+constexpr uint16_t HEARTBEAT_INTERVAL_MS = 1000;
+constexpr uint16_t HEARTBEAT_DEAD_MS     = 3000;
+
+constexpr size_t HELLO_PAYLOAD_SIZE     = 16;
+constexpr size_t HELLO_ACK_PAYLOAD_SIZE = 12;
+constexpr size_t INPUT_PAYLOAD_SIZE     = 14;
+
+enum class TransportKind { Usb, Wifi };
+
+struct FrameHeader {
+    uint8_t  type = 0;
+    uint8_t  flags = 0;
+    uint32_t seq = 0;
+    uint32_t payloadLen = 0;
+};
+
+struct InputEvent {
+    uint8_t action;    // MotionEvent.actionMasked (0=down 1=up 2=move 3=cancel)
+    uint8_t pointerId;
+    float   x;         // normalized 0..1 relative to the client surface
+    float   y;
+    float   pressure;
+};
+
+bool SendAll(SOCKET s, const uint8_t* data, size_t len);
+bool RecvExact(SOCKET s, uint8_t* data, size_t len);
+bool RecvFrame(SOCKET s, FrameHeader& header, std::vector<uint8_t>& payload);
+
+// One handshaken streaming session over a connected socket. Reader/monitor
+// threads are detached and keep the object alive through shared_ptr, so the
+// owner may drop its reference at any time; Close() is idempotent.
+class ProtocolSession : public std::enable_shared_from_this<ProtocolSession> {
+public:
+    using InputCallback  = std::function<void(const InputEvent&)>;
+    using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
+
+    ProtocolSession(SOCKET socket, TransportKind kind);
+    ~ProtocolSession();
+
+    // Server side: expects HELLO, answers HELLO_ACK (or REJECT). 5s deadline.
+    bool RunServerHandshake(uint16_t width, uint16_t height, uint8_t fps);
+
+    void Start(InputCallback onInput, ClosedCallback onClosed);
+    bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
+    void SendReject(uint8_t reason);
+    void Close(const std::string& reason);
+
+    TransportKind Kind() const { return m_Kind; }
+    bool IsAlive() const { return !m_Closed.load(); }
+
+private:
+    void ReaderLoop();
+    void MonitorLoop();
+    bool SendFrameLocked(uint8_t type, uint8_t flags, const uint8_t* payload, size_t len);
+
+    SOCKET m_Socket;
+    TransportKind m_Kind;
+    std::mutex m_SendMutex;
+    std::atomic<bool> m_Closed{ false };
+    std::atomic<bool> m_Started{ false };
+    std::atomic<uint64_t> m_LastRxTick{ 0 };
+    std::atomic<uint32_t> m_VideoSeq{ 0 };
+    InputCallback m_OnInput;
+    ClosedCallback m_OnClosed;
+    std::mutex m_CloseMutex;
+};
+
+} // namespace superclone

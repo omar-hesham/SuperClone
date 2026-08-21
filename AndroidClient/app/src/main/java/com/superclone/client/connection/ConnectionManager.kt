@@ -1,0 +1,107 @@
+package com.superclone.client.connection
+
+import android.util.Log
+import com.superclone.client.protocol.ProtocolSession
+import com.superclone.client.transport.Transport
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
+
+/**
+ * Drives the retry loop: each round walks the transport list in priority order
+ * (USB first, Wi-Fi fallback), holds a session until it dies, then backs off
+ * with exponential delay + jitter. A stable session (>10s) resets the backoff
+ * and earns one immediate reconnect attempt.
+ */
+class ConnectionManager(
+    private val transportsProvider: () -> List<Transport>,
+    private val requestWidth: Int,
+    private val requestHeight: Int,
+    private val requestFps: Int,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onState(state: ConnectionState, detail: String)
+        fun onConnected(transportName: String, width: Int, height: Int, fps: Int)
+        fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray)
+    }
+
+    private val tag = "SuperClone_ConnMgr"
+    private val running = AtomicBoolean(false)
+    @Volatile private var session: ProtocolSession? = null
+    private var thread: Thread? = null
+    private val backoffSteps = longArrayOf(500, 1000, 2000, 4000, 8000)
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        thread = Thread({ loop() }, "scln-connmgr").also { it.start() }
+    }
+
+    fun stop() {
+        running.set(false)
+        session?.close("stopped by user")
+        thread?.interrupt()
+        try { thread?.join(1500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        thread = null
+    }
+
+    fun sendInput(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float) {
+        session?.takeIf { it.isAlive }?.sendInput(action, pointerId, x, y, pressure)
+    }
+
+    private fun loop() {
+        var backoffIdx = 0
+        while (running.get()) {
+            var hadStableSession = false
+
+            for (transport in transportsProvider()) {
+                if (!running.get()) return
+                listener.onState(ConnectionState.CONNECTING, transport.name)
+
+                val socket = try {
+                    transport.connect()
+                } catch (e: Exception) {
+                    Log.d(tag, "${transport.name} connect failed: ${e.message}")
+                    continue
+                }
+
+                val s = ProtocolSession(socket) { flags, seq, payload ->
+                    listener.onVideoFrame(flags, seq, payload)
+                }
+                if (!s.handshake(requestWidth, requestHeight, requestFps)) {
+                    s.close("handshake failed")
+                    continue
+                }
+
+                session = s
+                listener.onConnected(transport.name, s.negotiatedWidth, s.negotiatedHeight, s.negotiatedFps)
+                listener.onState(ConnectionState.STREAMING, transport.name)
+
+                val startedAt = System.currentTimeMillis()
+                s.start()
+                s.awaitClosed()
+                session = null
+
+                hadStableSession = System.currentTimeMillis() - startedAt > 10_000
+                listener.onState(ConnectionState.DISCONNECTED, s.closeReason)
+                break // restart priority walk from the top so USB gets first chance again
+            }
+
+            if (!running.get()) return
+
+            if (hadStableSession) {
+                backoffIdx = 0
+                continue // one immediate reconnect attempt after a stable session drops
+            }
+
+            val delay = backoffSteps[minOf(backoffIdx, backoffSteps.size - 1)] + Random.nextLong(0, 250)
+            listener.onState(ConnectionState.BACKOFF, "retry in ${delay}ms")
+            try {
+                Thread.sleep(delay)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+            backoffIdx = minOf(backoffIdx + 1, backoffSteps.size - 1)
+        }
+    }
+}

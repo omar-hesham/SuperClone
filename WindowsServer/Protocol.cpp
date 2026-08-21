@@ -1,0 +1,222 @@
+#include "Protocol.h"
+#include <iostream>
+#include <cstring>
+
+#pragma comment(lib, "Ws2_32.lib")
+
+namespace superclone {
+
+static inline void Store32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v);
+}
+static inline uint32_t Load32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+static inline void Store16(uint8_t* p, uint16_t v) {
+    p[0] = uint8_t(v >> 8); p[1] = uint8_t(v);
+}
+static inline float LoadF32(const uint8_t* p) {
+    uint32_t bits = Load32(p);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+bool SendAll(SOCKET s, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, reinterpret_cast<const char*>(data) + sent, int(len - sent), 0);
+        if (n == SOCKET_ERROR || n == 0) return false;
+        sent += size_t(n);
+    }
+    return true;
+}
+
+bool RecvExact(SOCKET s, uint8_t* data, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(s, reinterpret_cast<char*>(data) + got, int(len - got), 0);
+        if (n <= 0) return false;
+        got += size_t(n);
+    }
+    return true;
+}
+
+bool RecvFrame(SOCKET s, FrameHeader& header, std::vector<uint8_t>& payload) {
+    uint8_t hdr[10];
+    if (!RecvExact(s, hdr, sizeof(hdr))) return false;
+
+    const uint32_t frameLen = Load32(hdr);
+    header.type = hdr[4];
+    header.flags = hdr[5];
+    header.seq = Load32(hdr + 6);
+
+    if (frameLen < FRAME_HEADER_TAIL) return false;
+    header.payloadLen = frameLen - FRAME_HEADER_TAIL;
+
+    const uint32_t maxLen = (header.type == MSG_VIDEO_FRAME) ? MAX_VIDEO_PAYLOAD : MAX_CTRL_PAYLOAD;
+    if (header.payloadLen > maxLen) return false;
+
+    payload.resize(header.payloadLen);
+    if (header.payloadLen > 0 && !RecvExact(s, payload.data(), header.payloadLen)) return false;
+    return true;
+}
+
+ProtocolSession::ProtocolSession(SOCKET socket, TransportKind kind)
+    : m_Socket(socket), m_Kind(kind) {
+    BOOL noDelay = TRUE;
+    setsockopt(m_Socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+}
+
+ProtocolSession::~ProtocolSession() {
+    if (m_Socket != INVALID_SOCKET) {
+        closesocket(m_Socket);
+        m_Socket = INVALID_SOCKET;
+    }
+}
+
+bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_t fps) {
+    DWORD timeoutMs = 5000;
+    setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+    FrameHeader header;
+    std::vector<uint8_t> payload;
+    if (!RecvFrame(m_Socket, header, payload)) return false;
+    if (header.type != MSG_HELLO || payload.size() != HELLO_PAYLOAD_SIZE) return false;
+    if (Load32(payload.data()) != PROTO_MAGIC) return false;
+
+    const uint8_t clientMajor = payload[4];
+    if (clientMajor != PROTO_VER_MAJOR) {
+        SendReject(REJECT_VERSION_MISMATCH);
+        return false;
+    }
+
+    uint8_t ack[HELLO_ACK_PAYLOAD_SIZE];
+    ack[0] = PROTO_VER_MAJOR;
+    ack[1] = PROTO_VER_MINOR;
+    ack[2] = 1; // codec: AVC
+    ack[3] = fps;
+    Store16(ack + 4, width);
+    Store16(ack + 6, height);
+    Store16(ack + 8, HEARTBEAT_INTERVAL_MS);
+    Store16(ack + 10, HEARTBEAT_DEAD_MS);
+
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    if (!SendFrameLocked(MSG_HELLO_ACK, 0, ack, sizeof(ack))) return false;
+
+    timeoutMs = 0; // reader relies on the heartbeat monitor, not socket timeouts
+    setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    m_LastRxTick = GetTickCount64();
+    return true;
+}
+
+void ProtocolSession::Start(InputCallback onInput, ClosedCallback onClosed) {
+    m_OnInput = std::move(onInput);
+    m_OnClosed = std::move(onClosed);
+    m_Started = true;
+    m_LastRxTick = GetTickCount64();
+
+    auto self = shared_from_this();
+    std::thread([self]() { self->ReaderLoop(); }).detach();
+    std::thread([self]() { self->MonitorLoop(); }).detach();
+}
+
+bool ProtocolSession::SendFrameLocked(uint8_t type, uint8_t flags, const uint8_t* payload, size_t len) {
+    uint8_t hdr[10];
+    Store32(hdr, uint32_t(len) + FRAME_HEADER_TAIL);
+    hdr[4] = type;
+    hdr[5] = flags;
+    uint32_t seq = (type == MSG_VIDEO_FRAME) ? m_VideoSeq.fetch_add(1) : 0;
+    Store32(hdr + 6, seq);
+
+    if (!SendAll(m_Socket, hdr, sizeof(hdr))) return false;
+    if (len > 0 && !SendAll(m_Socket, payload, len)) return false;
+    return true;
+}
+
+bool ProtocolSession::SendVideo(const uint8_t* data, size_t len, uint8_t flags) {
+    if (m_Closed.load() || len > MAX_VIDEO_PAYLOAD) return false;
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    if (!SendFrameLocked(MSG_VIDEO_FRAME, flags, data, len)) {
+        Close("video send failed");
+        return false;
+    }
+    return true;
+}
+
+void ProtocolSession::SendReject(uint8_t reason) {
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    SendFrameLocked(MSG_REJECT, 0, &reason, 1);
+}
+
+void ProtocolSession::Close(const std::string& reason) {
+    bool expected = false;
+    if (!m_Closed.compare_exchange_strong(expected, true)) return;
+
+    shutdown(m_Socket, SD_BOTH); // unblocks the reader thread
+    {
+        std::lock_guard<std::mutex> lock(m_CloseMutex);
+        if (m_Started && m_OnClosed) {
+            m_OnClosed(shared_from_this(), reason);
+        }
+    }
+}
+
+void ProtocolSession::ReaderLoop() {
+    FrameHeader header;
+    std::vector<uint8_t> payload;
+    std::string closeReason = "peer disconnected";
+
+    while (!m_Closed.load()) {
+        if (!RecvFrame(m_Socket, header, payload)) break;
+        m_LastRxTick = GetTickCount64();
+
+        switch (header.type) {
+        case MSG_INPUT_EVENT: {
+            if (payload.size() != INPUT_PAYLOAD_SIZE) {
+                closeReason = "malformed input event";
+                goto done;
+            }
+            InputEvent ev;
+            ev.action = payload[0];
+            ev.pointerId = payload[1];
+            ev.x = LoadF32(payload.data() + 2);
+            ev.y = LoadF32(payload.data() + 6);
+            ev.pressure = LoadF32(payload.data() + 10);
+            if (m_OnInput) m_OnInput(ev);
+            break;
+        }
+        case MSG_PING: {
+            std::lock_guard<std::mutex> lock(m_SendMutex);
+            if (!SendFrameLocked(MSG_PONG, 0, payload.data(), payload.size())) {
+                closeReason = "pong send failed";
+                goto done;
+            }
+            break;
+        }
+        case MSG_PONG:
+            break;
+        case MSG_DISCONNECT:
+            closeReason = "client requested disconnect";
+            goto done;
+        default:
+            closeReason = "unknown message type";
+            goto done;
+        }
+    }
+done:
+    Close(closeReason);
+}
+
+void ProtocolSession::MonitorLoop() {
+    while (!m_Closed.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const uint64_t last = m_LastRxTick.load();
+        if (last != 0 && GetTickCount64() - last > HEARTBEAT_DEAD_MS) {
+            Close("heartbeat timeout");
+            return;
+        }
+    }
+}
+
+} // namespace superclone
