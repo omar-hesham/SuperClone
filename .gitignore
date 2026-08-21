@@ -1,0 +1,20 @@
+# Reference clones (not part of the product)
+.reference/
+
+# Android
+AndroidClient/.gradle/
+AndroidClient/build/
+AndroidClient/app/build/
+AndroidClient/local.properties
+*.apk
+
+# Visual Studio / MSBuild
+WindowsServer/x64/
+WindowsServer/.vs/
+WindowsDriver/x64/
+WindowsDriver/.vs/
+*.user
+*.vcxproj.user
+
+# Misc
+*.log

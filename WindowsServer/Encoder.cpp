@@ -3,7 +3,6 @@
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
-#pragma comment(lib, "mfcore.lib")
 
 Encoder::Encoder() : m_pEncoder(nullptr), m_pDeviceManager(nullptr), m_ResetToken(0), m_Width(0), m_Height(0), m_Fps(60), m_FrameCount(0) {
     MFStartup(MF_VERSION);
