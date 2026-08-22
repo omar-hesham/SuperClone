@@ -21,8 +21,8 @@ public:
     struct Config {
         uint16_t usbPreferredPort = 8080;
         uint16_t wifiPort = 8081;
-        uint16_t width = 2200;
-        uint16_t height = 1440;
+        uint16_t width = 2456;   // MatePad 11.5 native panel (measured via wm size)
+        uint16_t height = 1600;
         uint8_t  fps = 60;
     };
 

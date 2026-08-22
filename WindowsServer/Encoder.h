@@ -5,23 +5,57 @@
 #include <mfidl.h>
 #include <mferror.h>
 #include <vector>
+#include <cstdint>
 
+// Hardware H.264 encoder (async MFT, e.g. NVENC) fed from BGRA desktop
+// textures. Internally converts BGRA -> NV12 with the D3D11 video processor.
+// Output is an Annex-B access unit per frame; keyframes carry SPS/PPS
+// (prepended from the cached sequence header when the MFT omits them).
 class Encoder {
 public:
     Encoder();
     ~Encoder();
 
-    bool Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps);
-    bool EncodeFrame(ID3D11Texture2D* pTexture, std::vector<uint8_t>& outEncodedData);
+    bool Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps);
+
+    // Feeds one BGRA texture (must match Initialize dimensions). May return
+    // true with empty output while a frame is still in the encoder pipeline.
+    bool EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
+                     std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe);
+
     void Cleanup();
 
 private:
-    IMFTransform* m_pEncoder;
-    IMFDXGIDeviceManager* m_pDeviceManager;
-    UINT m_ResetToken;
-    UINT m_Width;
-    UINT m_Height;
-    UINT m_Fps;
-    UINT64 m_FrameCount;
+    bool CreateVideoProcessor(ID3D11Device* pDevice);
+    bool ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppNv12);
+    bool WaitForEvent(DWORD wantedType, DWORD timeoutMs); // consumes matching event
+    bool DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe, DWORD timeoutMs);
+    void CacheSequenceHeader();
+
+    IMFTransform* m_pEncoder = nullptr;
+    IMFMediaEventGenerator* m_pEventGen = nullptr;
+    IMFDXGIDeviceManager* m_pDeviceManager = nullptr;
+    UINT m_ResetToken = 0;
+
+    ID3D11Device* m_pDevice = nullptr;               // not owned
+    ID3D11DeviceContext* m_pContext = nullptr;
+    ID3D11VideoDevice* m_pVideoDevice = nullptr;
+    ID3D11VideoContext* m_pVideoContext = nullptr;
+    ID3D11VideoProcessor* m_pVideoProcessor = nullptr;
+    ID3D11VideoProcessorEnumerator* m_pVpEnum = nullptr;
+
+    static constexpr int NV12_POOL = 3;
+    ID3D11Texture2D* m_Nv12Pool[NV12_POOL] = {};
+    ID3D11VideoProcessorOutputView* m_Nv12Views[NV12_POOL] = {};
+    int m_PoolIndex = 0;
+
+    UINT m_Width = 0;
+    UINT m_Height = 0;
+    UINT m_Fps = 60;
+    LONGLONG m_NextTimestamp = 0;    // 100ns units
+    int m_NeedInputCredits = 0;      // pending METransformNeedInput events
+    int m_HaveOutputCredits = 0;     // pending METransformHaveOutput events
+    std::vector<uint8_t> m_SequenceHeader;
     bool m_MFStarted = false;
+    bool m_Streaming = false;
 };

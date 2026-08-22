@@ -14,28 +14,39 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     private var seenKeyframe = false
 
     fun start() {
-        try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            // Without this, a 2200x1440 IDR can exceed the heuristic default input
-            // buffer size: put() throws AFTER dequeue, the index leaks, and after a
-            // few keyframes every input buffer is gone - permanent black screen.
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                } catch (_: Exception) {
+        // Vendor codecs (Huawei included) can reject optional keys at configure
+        // time, so walk a ladder from full-featured to bare. A failed configure
+        // can poison the codec instance - recreate it per attempt.
+        for (attempt in 0..2) {
+            try {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                if (attempt <= 1) {
+                    // Oversized IDRs overflow heuristic input buffers and leak
+                    // the dequeued index - a permanent black screen.
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
                 }
+                if (attempt == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                try {
+                    codec.configure(format, surface, null, 0)
+                    codec.start()
+                } catch (e: Exception) {
+                    try { codec.release() } catch (_: Exception) {}
+                    throw e
+                }
+                decoder = codec
+                isConfigured = true
+                seenKeyframe = false
+                Log.d(tag, "Decoder started for $width x $height (attempt $attempt)")
+                return
+            } catch (e: Exception) {
+                Log.w(tag, "Decoder configure attempt $attempt failed: ${e.message}")
             }
-            decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            decoder?.configure(format, surface, null, 0)
-            decoder?.start()
-            isConfigured = true
-            seenKeyframe = false
-            Log.d(tag, "Decoder started for $width x $height")
-        } catch (e: Exception) {
-            Log.e(tag, "Failed to start decoder: ${e.message}")
-            isConfigured = false
         }
+        Log.e(tag, "Failed to start decoder after all attempts")
+        isConfigured = false
     }
 
     /**

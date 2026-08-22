@@ -1,10 +1,16 @@
+#include <initguid.h>
 #include "Encoder.h"
+#include <mftransform.h>
+#include <icodecapi.h>
+#include <codecapi.h>
 #include <iostream>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "d3d11.lib")
 
-Encoder::Encoder() : m_pEncoder(nullptr), m_pDeviceManager(nullptr), m_ResetToken(0), m_Width(0), m_Height(0), m_Fps(60), m_FrameCount(0) {
+Encoder::Encoder() {
     m_MFStarted = SUCCEEDED(MFStartup(MF_VERSION));
 }
 
@@ -13,50 +19,387 @@ Encoder::~Encoder() {
     if (m_MFStarted) MFShutdown();
 }
 
-bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps) {
-    m_Width = width;
-    m_Height = height;
-    m_Fps = fps;
-    
-    HRESULT hr = MFCreateDXGIDeviceManager(&m_ResetToken, &m_pDeviceManager);
-    if (FAILED(hr)) return false;
-
-    hr = m_pDeviceManager->ResetDevice(pDevice, m_ResetToken);
-    if (FAILED(hr)) return false;
-
-    // TODO: Create H.264 Encoder MFT (IMFTransform)
-    // hr = CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_pEncoder));
-    // Set Input/Output Types (NV12/ARGB to H.264)
-    // Process messages (MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)
-    
-    std::cout << "Encoder Initialized (Stub) for " << width << "x" << height << " at " << fps << "fps." << std::endl;
-    return true;
+static void SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value) {
+    VARIANT v{};
+    v.vt = VT_UI4;
+    v.ulVal = value;
+    api->SetValue(&guid, &v); // best effort - not every encoder exposes every knob
 }
 
-bool Encoder::EncodeFrame(ID3D11Texture2D* pTexture, std::vector<uint8_t>& outEncodedData) {
-    if (!m_pEncoder) {
-        // Fallback or uninitialized state (Stub behavior)
-        outEncodedData.clear();
+bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps) {
+    if (!m_MFStarted || !pDevice) {
+        std::cerr << "[encoder] MFStartup failed or no device" << std::endl;
+        return false;
+    }
+    m_pDevice = pDevice;
+    m_pDevice->GetImmediateContext(&m_pContext);
+    m_Width = width;
+    m_Height = height;
+    m_Fps = fps ? fps : 60;
+
+    HRESULT hr = MFCreateDXGIDeviceManager(&m_ResetToken, &m_pDeviceManager);
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] MFCreateDXGIDeviceManager failed: 0x" << std::hex << hr << std::endl;
+        return false;
+    }
+    hr = m_pDeviceManager->ResetDevice(pDevice, m_ResetToken);
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] DXGI manager ResetDevice failed: 0x" << std::hex << hr << std::endl;
         return false;
     }
 
-    // TODO: 
-    // 1. Create IMFSample from ID3D11Texture2D
-    // 2. Pass to m_pEncoder->ProcessInput
-    // 3. Retrieve encoded NAL units via m_pEncoder->ProcessOutput
-    // 4. Append to outEncodedData
+    if (!CreateVideoProcessor(pDevice)) {
+        std::cerr << "[encoder] D3D11 video processor unavailable" << std::endl;
+        return false;
+    }
 
-    m_FrameCount++;
+    // Find a hardware H.264 encoder MFT (NVENC / QuickSync / AMF).
+    MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                   MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                   &inInfo, &outInfo, &activates, &count);
+    if (FAILED(hr) || count == 0) {
+        std::cerr << "[encoder] No hardware H.264 encoder MFT found" << std::endl;
+        return false;
+    }
+
+    // Try every candidate: a registered MFT can still fail to activate when
+    // its GPU is disabled (e.g. a disabled NVIDIA card leaves its NVENC MFT
+    // registered but dead) - fall through to the next one (Quick Sync etc.).
+    char chosenName[256]{};
+    for (UINT32 i = 0; i < count && !m_pEncoder; ++i) {
+        WCHAR name[256] = L"(unnamed)";
+        activates[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, ARRAYSIZE(name), nullptr);
+        char nameA[256]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, nameA, sizeof(nameA) - 1, nullptr, nullptr);
+
+        hr = activates[i]->ActivateObject(IID_PPV_ARGS(&m_pEncoder));
+        if (FAILED(hr) || !m_pEncoder) {
+            std::cerr << "[encoder] Skipping " << nameA << " (activate failed: 0x"
+                      << std::hex << hr << std::dec << ")" << std::endl;
+            m_pEncoder = nullptr;
+            continue;
+        }
+        memcpy(chosenName, nameA, sizeof(chosenName));
+    }
+    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+
+    if (!m_pEncoder) {
+        std::cerr << "[encoder] No usable hardware H.264 encoder could be activated" << std::endl;
+        return false;
+    }
+    std::cout << "[encoder] Using " << chosenName << std::endl;
+
+    // Hardware encoders are async MFTs: unlock and drive them via events.
+    IMFAttributes* attrs = nullptr;
+    if (SUCCEEDED(m_pEncoder->GetAttributes(&attrs)) && attrs) {
+        attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        attrs->Release();
+    }
+    hr = m_pEncoder->QueryInterface(IID_PPV_ARGS(&m_pEventGen));
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] MFT is not event driven" << std::endl;
+        return false;
+    }
+
+    hr = m_pEncoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(m_pDeviceManager));
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] MFT rejected the D3D manager" << std::endl;
+        return false;
+    }
+
+    ICodecAPI* codecApi = nullptr;
+    if (SUCCEEDED(m_pEncoder->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVGOPSize, m_Fps * 2);
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        VARIANT vLow{};
+        vLow.vt = VT_BOOL;
+        vLow.boolVal = VARIANT_TRUE;
+        codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &vLow);
+        codecApi->Release();
+    }
+
+    // Output type must be set before input on encoders.
+    IMFMediaType* outType = nullptr;
+    MFCreateMediaType(&outType);
+    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    outType->SetUINT32(MF_MT_AVG_BITRATE, bitrateBps);
+    MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, m_Width, m_Height);
+    MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, m_Fps, 1);
+    MFSetAttributeRatio(outType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    hr = m_pEncoder->SetOutputType(0, outType, 0);
+    outType->Release();
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] SetOutputType failed: 0x" << std::hex << hr << std::endl;
+        return false;
+    }
+
+    IMFMediaType* inType = nullptr;
+    MFCreateMediaType(&inType);
+    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, m_Width, m_Height);
+    MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, m_Fps, 1);
+    MFSetAttributeRatio(inType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    hr = m_pEncoder->SetInputType(0, inType, 0);
+    inType->Release();
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] SetInputType failed: 0x" << std::hex << hr << std::endl;
+        return false;
+    }
+
+    CacheSequenceHeader();
+
+    hr = m_pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    if (FAILED(hr)) {
+        std::cerr << "[encoder] BEGIN_STREAMING failed: 0x" << std::hex << hr << std::endl;
+        return false;
+    }
+    m_pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    m_Streaming = true;
+
+    std::cout << "[encoder] H.264 " << m_Width << "x" << m_Height << " @" << m_Fps
+              << "fps, " << bitrateBps / 1000000 << " Mbit/s CBR" << std::endl;
+    return true;
+}
+
+bool Encoder::CreateVideoProcessor(ID3D11Device* pDevice) {
+    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&m_pVideoDevice)))) return false;
+    if (FAILED(m_pContext->QueryInterface(IID_PPV_ARGS(&m_pVideoContext)))) return false;
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    desc.InputWidth = m_Width;
+    desc.InputHeight = m_Height;
+    desc.OutputWidth = m_Width;
+    desc.OutputHeight = m_Height;
+    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    if (FAILED(m_pVideoDevice->CreateVideoProcessorEnumerator(&desc, &m_pVpEnum))) return false;
+    if (FAILED(m_pVideoDevice->CreateVideoProcessor(m_pVpEnum, 0, &m_pVideoProcessor))) return false;
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = m_Width;
+    texDesc.Height = m_Height;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_NV12;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    for (int i = 0; i < NV12_POOL; ++i) {
+        if (FAILED(m_pDevice->CreateTexture2D(&texDesc, nullptr, &m_Nv12Pool[i]))) return false;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+        ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(m_pVideoDevice->CreateVideoProcessorOutputView(
+                m_Nv12Pool[i], m_pVpEnum, &ovDesc, &m_Nv12Views[i]))) return false;
+    }
+    return true;
+}
+
+bool Encoder::ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppNv12) {
+    const int slot = m_PoolIndex;
+    m_PoolIndex = (m_PoolIndex + 1) % NV12_POOL;
+
+    ID3D11VideoProcessorInputView* inView = nullptr;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+    ivDesc.FourCC = 0;
+    ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    HRESULT hr = m_pVideoDevice->CreateVideoProcessorInputView(pBgraTexture, m_pVpEnum, &ivDesc, &inView);
+    if (FAILED(hr)) return false;
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inView;
+    hr = m_pVideoContext->VideoProcessorBlt(m_pVideoProcessor, m_Nv12Views[slot], 0, 1, &stream);
+    inView->Release();
+    if (FAILED(hr)) return false;
+
+    *ppNv12 = m_Nv12Pool[slot];
+    return true;
+}
+
+bool Encoder::WaitForEvent(DWORD wantedType, DWORD timeoutMs) {
+    // Both event kinds are counted: discarding a HaveOutput while waiting for
+    // NeedInput (or vice versa) wedges the MFT - it grants new NeedInput only
+    // after its pending output is consumed.
+    int* wantedCredit = (wantedType == METransformNeedInput) ? &m_NeedInputCredits : &m_HaveOutputCredits;
+    if (*wantedCredit > 0) {
+        --(*wantedCredit);
+        return true;
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        IMFMediaEvent* event = nullptr;
+        HRESULT hr = m_pEventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+            if (GetTickCount64() >= deadline) return false;
+            Sleep(1);
+            continue;
+        }
+        if (FAILED(hr)) return false;
+
+        MediaEventType type = MEUnknown;
+        event->GetType(&type);
+        event->Release();
+
+        if ((DWORD)type == wantedType) return true;
+        if (type == METransformNeedInput) ++m_NeedInputCredits;
+        else if (type == METransformHaveOutput) ++m_HaveOutputCredits;
+        // Anything else (drain/marker notifications) is ignorable here.
+    }
+}
+
+void Encoder::CacheSequenceHeader() {
+    IMFMediaType* current = nullptr;
+    if (SUCCEEDED(m_pEncoder->GetOutputCurrentType(0, &current)) && current) {
+        UINT32 blobSize = 0;
+        if (SUCCEEDED(current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blobSize)) && blobSize > 0) {
+            m_SequenceHeader.resize(blobSize);
+            current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, m_SequenceHeader.data(), blobSize, nullptr);
+        }
+        current->Release();
+    }
+}
+
+bool Encoder::DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe, DWORD timeoutMs) {
+    if (!WaitForEvent(METransformHaveOutput, timeoutMs)) return false;
+
+    MFT_OUTPUT_DATA_BUFFER output{};
+    output.dwStreamID = 0;
+    DWORD status = 0;
+    HRESULT hr = m_pEncoder->ProcessOutput(0, 1, &output, &status);
+
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        IMFMediaType* newType = nullptr;
+        if (SUCCEEDED(m_pEncoder->GetOutputAvailableType(0, 0, &newType)) && newType) {
+            m_pEncoder->SetOutputType(0, newType, 0);
+            newType->Release();
+            CacheSequenceHeader();
+        }
+        return false; // caller retries on the next frame
+    }
+    if (FAILED(hr) || !output.pSample) {
+        if (output.pEvents) output.pEvents->Release();
+        return false;
+    }
+
+    UINT32 cleanPoint = 0;
+    output.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
+    outIsKeyframe = cleanPoint != 0;
+
+    IMFMediaBuffer* buffer = nullptr;
+    if (SUCCEEDED(output.pSample->ConvertToContiguousBuffer(&buffer)) && buffer) {
+        BYTE* data = nullptr;
+        DWORD len = 0;
+        if (SUCCEEDED(buffer->Lock(&data, nullptr, &len)) && data) {
+            // Keyframes must carry SPS/PPS. If the encoder did not put them
+            // in-band, prepend the cached sequence header.
+            bool needHeader = false;
+            if (outIsKeyframe && !m_SequenceHeader.empty() && len > 4) {
+                const uint8_t* p = data;
+                size_t offset = (p[2] == 1) ? 3 : 4; // 00 00 01 / 00 00 00 01
+                uint8_t nalType = p[offset] & 0x1F;
+                needHeader = (nalType != 7); // 7 = SPS
+            }
+            outAccessUnit.clear();
+            if (needHeader) {
+                outAccessUnit.insert(outAccessUnit.end(), m_SequenceHeader.begin(), m_SequenceHeader.end());
+            }
+            outAccessUnit.insert(outAccessUnit.end(), data, data + len);
+            buffer->Unlock();
+        }
+        buffer->Release();
+    }
+    output.pSample->Release();
+    if (output.pEvents) output.pEvents->Release();
+    return !outAccessUnit.empty();
+}
+
+bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
+                          std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe) {
+    outAccessUnit.clear();
+    outIsKeyframe = false;
+    if (!m_Streaming || !pBgraTexture) return false;
+
+    // Pick up a straggler AU from the previous input first - on a static
+    // desktop the next input may be 500ms away and the frame would rot here.
+    std::vector<uint8_t> straggler;
+    bool stragglerKey = false;
+    const bool gotStraggler = DrainOutput(straggler, stragglerKey, 0);
+
+    ID3D11Texture2D* nv12 = nullptr;
+    if (!ConvertToNv12(pBgraTexture, &nv12)) return false;
+
+    if (!WaitForEvent(METransformNeedInput, 250)) {
+        return false; // encoder busy - drop this frame rather than stall capture
+    }
+
+    if (forceKeyframe) {
+        ICodecAPI* codecApi = nullptr;
+        if (SUCCEEDED(m_pEncoder->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {
+            SetCodecApiUint32(codecApi, CODECAPI_AVEncVideoForceKeyFrame, 1);
+            codecApi->Release();
+        }
+    }
+
+    IMFMediaBuffer* mfBuffer = nullptr;
+    HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12, 0, FALSE, &mfBuffer);
+    if (FAILED(hr)) return false;
+
+    IMFSample* sample = nullptr;
+    MFCreateSample(&sample);
+    sample->AddBuffer(mfBuffer);
+    mfBuffer->Release();
+
+    const LONGLONG duration = 10'000'000LL / m_Fps;
+    sample->SetSampleTime(m_NextTimestamp);
+    sample->SetSampleDuration(duration);
+    m_NextTimestamp += duration;
+
+    hr = m_pEncoder->ProcessInput(0, sample, 0);
+    sample->Release();
+    if (FAILED(hr)) return false;
+
+    if (gotStraggler) {
+        outAccessUnit = std::move(straggler);
+        outIsKeyframe = stragglerKey;
+        return true;
+    }
+
+    // Low-latency mode emits 1-in-1-out; a short wait keeps glass-to-glass
+    // delay tight without stalling when the encoder pipelines a frame.
+    DrainOutput(outAccessUnit, outIsKeyframe, 100);
     return true;
 }
 
 void Encoder::Cleanup() {
-    if (m_pEncoder) {
-        m_pEncoder->Release();
-        m_pEncoder = nullptr;
+    if (m_pEncoder && m_Streaming) {
+        m_pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        m_Streaming = false;
     }
-    if (m_pDeviceManager) {
-        m_pDeviceManager->Release();
-        m_pDeviceManager = nullptr;
+    for (int i = 0; i < NV12_POOL; ++i) {
+        if (m_Nv12Views[i]) { m_Nv12Views[i]->Release(); m_Nv12Views[i] = nullptr; }
+        if (m_Nv12Pool[i]) { m_Nv12Pool[i]->Release(); m_Nv12Pool[i] = nullptr; }
     }
+    if (m_pVideoProcessor) { m_pVideoProcessor->Release(); m_pVideoProcessor = nullptr; }
+    if (m_pVpEnum) { m_pVpEnum->Release(); m_pVpEnum = nullptr; }
+    if (m_pVideoContext) { m_pVideoContext->Release(); m_pVideoContext = nullptr; }
+    if (m_pVideoDevice) { m_pVideoDevice->Release(); m_pVideoDevice = nullptr; }
+    if (m_pEventGen) { m_pEventGen->Release(); m_pEventGen = nullptr; }
+    if (m_pEncoder) { m_pEncoder->Release(); m_pEncoder = nullptr; }
+    if (m_pDeviceManager) { m_pDeviceManager->Release(); m_pDeviceManager = nullptr; }
+    if (m_pContext) { m_pContext->Release(); m_pContext = nullptr; }
 }

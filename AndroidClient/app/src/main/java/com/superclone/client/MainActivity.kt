@@ -32,8 +32,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var connectionManager: ConnectionManager? = null
     private var videoDecoder: VideoDecoder? = null
     private val decoderLock = Any()
-    private var negotiatedWidth = 2200
-    private var negotiatedHeight = 1440
+    private var negotiatedWidth = 2456  // MatePad 11.5 native panel
+    private var negotiatedHeight = 1600
     private var syntheticCount = 0L
     // Manager teardown blocks up to join(1500) - never on the UI thread (ANR).
     private val teardownExecutor = Executors.newSingleThreadExecutor { r ->
@@ -86,7 +86,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 transports
             },
-            requestWidth = 2200, requestHeight = 1440, requestFps = 60,
+            requestWidth = 2456, requestHeight = 1600, requestFps = 60,
             listener = object : ConnectionManager.Listener {
                 override fun onState(state: ConnectionState, detail: String) {
                     when (state) {

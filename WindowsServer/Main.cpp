@@ -88,8 +88,11 @@ int main(int argc, char* argv[]) {
     Encoder encoder;
     bool capturePipeline = false;
     if (!testPattern) {
+        // Encode at the CAPTURED desktop resolution; the tablet decoder follows
+        // the bitstream dimensions from SPS, not the negotiated hint.
         if (captureMgr.Initialize() &&
-            encoder.Initialize(captureMgr.GetDevice(), config.width, config.height, config.fps)) {
+            encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
+                               config.fps, 15'000'000 /*15 Mbit/s CBR*/)) {
             capturePipeline = true;
         } else {
             std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
@@ -97,10 +100,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    bool warnedStubEncoder = false;
     uint32_t syntheticSeq = 0;
     const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
     auto nextFrame = std::chrono::steady_clock::now();
+    auto lastEncode = std::chrono::steady_clock::now() - frameInterval;
+    uint64_t statFrames = 0, statBytes = 0;
+    auto statWindowStart = std::chrono::steady_clock::now();
 
     while (g_Running) {
         if (!connectionMgr.HasActiveSession()) {
@@ -125,20 +130,41 @@ int main(int argc, char* argv[]) {
             nextFrame += frameInterval;
             std::this_thread::sleep_until(nextFrame);
         } else if (capturePipeline) {
-            ID3D11Texture2D* frame = nullptr;
-            if (captureMgr.CaptureFrame(&frame) && frame) {
-                std::vector<uint8_t> encoded;
-                if (encoder.EncodeFrame(frame, encoded) && !encoded.empty()) {
-                    uint8_t flags = connectionMgr.ConsumeKeyframeRequest() ? FLAG_VIDEO_CONFIG : 0;
-                    connectionMgr.SendVideoFrame(encoded.data(), encoded.size(), flags);
-                } else if (!warnedStubEncoder) {
-                    warnedStubEncoder = true;
-                    std::cout << "[video] encoder produced no data (stub) - run with --test-pattern "
-                                 "to exercise the transport until M3 lands" << std::endl;
+            ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(50);
+            const bool haveNewFrame = frame != nullptr;
+            if (!frame) frame = captureMgr.LatestFrame();
+
+            if (frame) {
+                // Cap to the negotiated fps (the monitor may refresh at 75Hz+).
+                // Duplication only reports CHANGES, so on a static desktop we
+                // re-encode the last frame every 500ms - otherwise a fresh
+                // session would stare at a black screen until the mouse moves.
+                auto now = std::chrono::steady_clock::now();
+                const bool due = now - lastEncode >= frameInterval - std::chrono::milliseconds(2);
+                const bool keepalive = !haveNewFrame &&
+                    now - lastEncode >= std::chrono::milliseconds(500);
+                if ((haveNewFrame && due) || keepalive) {
+                    lastEncode = now;
+                    bool force = connectionMgr.ConsumeKeyframeRequest();
+                    std::vector<uint8_t> encoded;
+                    bool isKeyframe = false;
+                    if (encoder.EncodeFrame(frame, force, encoded, isKeyframe) && !encoded.empty()) {
+                        connectionMgr.SendVideoFrame(encoded.data(), encoded.size(),
+                                                     isKeyframe ? FLAG_VIDEO_CONFIG : 0);
+                        statFrames++;
+                        statBytes += encoded.size();
+                    }
                 }
-                frame->Release();
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now - statWindowStart >= std::chrono::seconds(5)) {
+                double secs = std::chrono::duration<double>(now - statWindowStart).count();
+                std::cout << "[video] " << statFrames / secs << " fps, "
+                          << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s" << std::endl;
+                statFrames = 0;
+                statBytes = 0;
+                statWindowStart = now;
             }
         }
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <iostream>
 
@@ -10,13 +11,33 @@ public:
     ~CaptureManager();
 
     bool Initialize();
-    bool CaptureFrame(ID3D11Texture2D** ppFrame);
+
+    // Returns the manager-owned BGRA copy of the newest desktop frame, or
+    // nullptr when no new frame arrived within the wait window. The texture
+    // is copied BEFORE ReleaseFrame, so it stays stable while the encoder
+    // reads it. Caller must NOT Release the returned pointer.
+    ID3D11Texture2D* AcquireLatestFrame(UINT timeoutMs = 100);
+
+    // Last successfully captured frame (duplication only reports changes, so
+    // a static desktop needs re-encoding of this). Null until a frame arrived.
+    ID3D11Texture2D* LatestFrame() const { return m_HasFrame ? m_CopyTex : nullptr; }
+
     void Cleanup();
 
     ID3D11Device* GetDevice() const { return m_Device; }
+    UINT Width() const { return m_Width; }
+    UINT Height() const { return m_Height; }
 
 private:
+    // Recreates only the duplication + copy texture; the D3D device (which the
+    // encoder shares) is left untouched.
+    bool CreateDuplication();
+
     ID3D11Device* m_Device;
     ID3D11DeviceContext* m_DeviceContext;
     IDXGIOutputDuplication* m_DeskDupl;
+    ID3D11Texture2D* m_CopyTex = nullptr;
+    UINT m_Width = 0;
+    UINT m_Height = 0;
+    bool m_HasFrame = false;
 };
