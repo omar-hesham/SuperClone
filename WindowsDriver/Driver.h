@@ -22,9 +22,16 @@ namespace Microsoft::WRL::Wrappers
 
 namespace ScreenClone
 {
-    inline constexpr DWORD MonitorWidth = 2200;
-    inline constexpr DWORD MonitorHeight = 1440;
-    inline constexpr DWORD MonitorRefreshRate = 120;
+    // MEASURED on the real device (adb shell wm size): the MatePad 11.5 panel
+    // is 2456x1600, not the 2200x1440 the original brief assumed. Advertising
+    // the true native mode is the whole point of shipping our own driver -
+    // the third-party adapters top out below it and force a scaled picture.
+    inline constexpr DWORD MonitorWidth = 2456;
+    inline constexpr DWORD MonitorHeight = 1600;
+    // The panel does 120Hz, but this host is Windows 10 19045 (IddCx ~1.4) and
+    // the Skylake iGPU encoder sustains ~43fps at 1080p, so 60Hz is what we can
+    // actually feed. Raise once the encoder demonstrably keeps up.
+    inline constexpr DWORD MonitorRefreshRate = 60;
     inline constexpr DWORD MonitorCount = 1;
 
     struct Direct3DDevice

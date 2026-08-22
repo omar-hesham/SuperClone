@@ -80,7 +80,7 @@ namespace ScreenClone
         caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
         caps.EndPointDiagnostics.pEndPointFriendlyName = L"Screen Clone Virtual Display";
         caps.EndPointDiagnostics.pEndPointManufacturerName = L"Screen Clone";
-        caps.EndPointDiagnostics.pEndPointModelName = L"Huawei MatePad 11.5 (2200x1440 120Hz)";
+        caps.EndPointDiagnostics.pEndPointModelName = L"SuperClone - Huawei MatePad 11.5 (2456x1600)";
 
         IDDCX_ENDPOINT_VERSION version{};
         version.Size = sizeof(version);
