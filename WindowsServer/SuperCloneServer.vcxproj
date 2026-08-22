@@ -61,6 +61,7 @@
     <ClCompile Include="Connection\ConnectionManager.cpp" />
     <ClCompile Include="CursorCompositor.cpp" />
     <ClCompile Include="Encoder.cpp" />
+    <ClCompile Include="FramePipeline.cpp" />
     <ClCompile Include="InputInjector.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="Protocol.cpp" />
@@ -72,6 +73,7 @@
     <ClInclude Include="Connection\ConnectionManager.h" />
     <ClInclude Include="CursorCompositor.h" />
     <ClInclude Include="Encoder.h" />
+    <ClInclude Include="FramePipeline.h" />
     <ClInclude Include="InputInjector.h" />
     <ClInclude Include="Protocol.h" />
     <ClInclude Include="Transport\AdbProcess.h" />

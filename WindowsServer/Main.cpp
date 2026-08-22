@@ -6,6 +6,7 @@
 #include <cstring>
 #include "CaptureManager.h"
 #include "Encoder.h"
+#include "FramePipeline.h"
 #include "Protocol.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
@@ -139,22 +140,20 @@ int main(int argc, char* argv[]) {
                      "Set SUPERCLONE_ADB or install platform-tools." << std::endl;
     }
 
-    uint32_t syntheticSeq = 0;
-    const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
-    auto nextFrame = std::chrono::steady_clock::now();
-    auto lastEncode = std::chrono::steady_clock::now() - frameInterval;
-    bool pendingDirty = false;  // a captured change still waiting for the fps gate
-    uint64_t statFrames = 0, statBytes = 0;
-    auto statWindowStart = std::chrono::steady_clock::now();
+    FramePipeline pipeline;
 
-    while (g_Running) {
-        if (!connectionMgr.HasActiveSession()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            nextFrame = std::chrono::steady_clock::now();
-            continue;
-        }
+    if (testPattern) {
+        uint32_t syntheticSeq = 0;
+        const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
+        auto nextFrame = std::chrono::steady_clock::now();
 
-        if (testPattern) {
+        while (g_Running) {
+            if (!connectionMgr.HasActiveSession()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                nextFrame = std::chrono::steady_clock::now();
+                continue;
+            }
+
             // Synthetic transport-validation frames: the client counts them
             // (FLAG_VIDEO_SYNTHETIC) instead of decoding.
             std::vector<uint8_t> payload(2048, 0);
@@ -169,52 +168,25 @@ int main(int argc, char* argv[]) {
 
             nextFrame += frameInterval;
             std::this_thread::sleep_until(nextFrame);
-        } else if (capturePipeline) {
-            // Short poll: a long wait here plus the encoder drain used to stack
-            // into ~160ms per frame (~6fps). The fps cap below does the pacing.
-            ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(8);
-            if (frame) {
-                // A change arrived. If the fps gate suppresses it we must NOT
-                // forget it: duplication is change-driven, so the suppressed
-                // frame would otherwise wait for the 500ms keepalive - the
-                // single worst source of perceived lag.
-                pendingDirty = true;
-            } else {
-                // A cursor moving over an otherwise static desktop produces no
-                // duplication frame at all - repaint it ourselves so the mirror
-                // does not look frozen.
-                if (captureMgr.RefreshCursorOnly()) pendingDirty = true;
-                frame = captureMgr.LatestFrame();
-            }
+        }
+    } else if (capturePipeline) {
+        if (!pipeline.Start(captureMgr, encoder, connectionMgr, config.fps)) {
+            std::cerr << "Pipeline start failed" << std::endl;
+            g_Running = false;
+        }
 
-            if (frame) {
-                // Cap to the negotiated fps (the monitor may refresh at 75Hz+).
-                // Static desktops still get a keepalive re-encode so a fresh
-                // session is not left staring at a black screen.
-                auto now = std::chrono::steady_clock::now();
-                const bool due = now - lastEncode >= frameInterval - std::chrono::milliseconds(2);
-                const bool keepalive = !pendingDirty &&
-                    now - lastEncode >= std::chrono::milliseconds(500);
-                if ((pendingDirty && due) || keepalive) {
-                    bool force = connectionMgr.ConsumeKeyframeRequest();
-                    std::vector<uint8_t> encoded;
-                    bool isKeyframe = false;
-                    if (encoder.EncodeFrame(frame, force, encoded, isKeyframe)) {
-                        pendingDirty = false;
-                        lastEncode = now; // only once the frame really entered the encoder
-                        if (!encoded.empty()) {
-                            connectionMgr.SendVideoFrame(encoded.data(), encoded.size(),
-                                                         isKeyframe ? FLAG_VIDEO_CONFIG : 0);
-                            statFrames++;
-                            statBytes += encoded.size();
-                        }
-                    }
-                }
-            }
+        uint64_t statFrames = 0, statBytes = 0;
+        auto statWindowStart = std::chrono::steady_clock::now();
 
+        while (g_Running) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             auto now = std::chrono::steady_clock::now();
             if (now - statWindowStart >= std::chrono::seconds(5)) {
                 double secs = std::chrono::duration<double>(now - statWindowStart).count();
+                uint64_t f = 0, b = 0;
+                pipeline.SnapshotAndResetStats(f, b);
+                statFrames += f;
+                statBytes += b;
                 std::cout << "[video] " << statFrames / secs << " fps, "
                           << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s" << std::endl;
                 statFrames = 0;
@@ -225,8 +197,19 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "SuperClone Server stopping..." << std::endl;
-    adbMgr.Stop();          // removes only our own reverse mapping
+    // Teardown order matters:
+    // 1) stop + join capture & encode stages (all their waits are bounded),
+    //    so CaptureManager/Encoder are quiescent long before they are destroyed;
+    // 2) tear down connections - closing the session socket unblocks any send()
+    //    parked in the sender stage;
+    // 3) join the sender, which can no longer touch ConnectionManager.
+    // Order matters: closing the session unblocks a sender parked in send(),
+    // so it must happen BEFORE JoinSender. adb teardown runs last because its
+    // subprocess timeouts can take seconds and would delay that unblock.
+    if (capturePipeline) pipeline.RequestStop();
     connectionMgr.Stop();
+    if (capturePipeline) pipeline.JoinSender();
+    adbMgr.Stop();          // removes only our own reverse mapping
     injector.Shutdown();
     WSACleanup();
     return 0;
