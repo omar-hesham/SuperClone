@@ -5,6 +5,8 @@
 #include <mfidl.h>
 #include <mferror.h>
 #include <vector>
+#include <deque>
+#include <utility>
 #include <cstdint>
 
 // Hardware H.264 encoder (async MFT, e.g. NVENC) fed from BGRA desktop
@@ -28,8 +30,12 @@ public:
 private:
     bool CreateVideoProcessor(ID3D11Device* pDevice);
     bool ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppNv12);
-    bool WaitForEvent(DWORD wantedType, DWORD timeoutMs); // consumes matching event
-    bool DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe, DWORD timeoutMs);
+    // Pumps MFT events for up to timeoutMs: every HaveOutput is processed
+    // IMMEDIATELY into m_Ready (QSV grants new NeedInput only after its output
+    // is consumed), NeedInput events become credits. Returns when an input
+    // credit exists (if waitForInputCredit) or the timeout expires.
+    void PumpEvents(DWORD timeoutMs, bool waitForInputCredit);
+    void HandleOutputEvent();
     void CacheSequenceHeader();
 
     IMFTransform* m_pEncoder = nullptr;
@@ -54,7 +60,7 @@ private:
     UINT m_Fps = 60;
     LONGLONG m_NextTimestamp = 0;    // 100ns units
     int m_NeedInputCredits = 0;      // pending METransformNeedInput events
-    int m_HaveOutputCredits = 0;     // pending METransformHaveOutput events
+    std::deque<std::pair<std::vector<uint8_t>, bool>> m_Ready; // encoded AUs (data, isKeyframe)
     std::vector<uint8_t> m_SequenceHeader;
     bool m_MFStarted = false;
     bool m_Streaming = false;

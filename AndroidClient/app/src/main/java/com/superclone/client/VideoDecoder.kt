@@ -24,6 +24,10 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                     // Oversized IDRs overflow heuristic input buffers and leak
                     // the dequeued index - a permanent black screen.
                     format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+                    // Realtime priority + high operating rate discourage the
+                    // codec from buffering frames it could render now.
+                    format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
                 }
                 if (attempt == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)

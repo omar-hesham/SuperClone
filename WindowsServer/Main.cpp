@@ -130,7 +130,9 @@ int main(int argc, char* argv[]) {
             nextFrame += frameInterval;
             std::this_thread::sleep_until(nextFrame);
         } else if (capturePipeline) {
-            ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(50);
+            // Short poll: a long wait here plus the encoder drain used to stack
+            // into ~160ms per frame (~6fps). The fps cap below does the pacing.
+            ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(8);
             const bool haveNewFrame = frame != nullptr;
             if (!frame) frame = captureMgr.LatestFrame();
 

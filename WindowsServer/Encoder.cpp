@@ -230,34 +230,32 @@ bool Encoder::ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppN
     return true;
 }
 
-bool Encoder::WaitForEvent(DWORD wantedType, DWORD timeoutMs) {
-    // Both event kinds are counted: discarding a HaveOutput while waiting for
-    // NeedInput (or vice versa) wedges the MFT - it grants new NeedInput only
-    // after its pending output is consumed.
-    int* wantedCredit = (wantedType == METransformNeedInput) ? &m_NeedInputCredits : &m_HaveOutputCredits;
-    if (*wantedCredit > 0) {
-        --(*wantedCredit);
-        return true;
-    }
-
+void Encoder::PumpEvents(DWORD timeoutMs, bool waitForInputCredit) {
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
+        if (waitForInputCredit && m_NeedInputCredits > 0) return;
+
         IMFMediaEvent* event = nullptr;
         HRESULT hr = m_pEventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
         if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-            if (GetTickCount64() >= deadline) return false;
+            if (GetTickCount64() >= deadline) return;
             Sleep(1);
             continue;
         }
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return;
 
         MediaEventType type = MEUnknown;
         event->GetType(&type);
         event->Release();
 
-        if ((DWORD)type == wantedType) return true;
-        if (type == METransformNeedInput) ++m_NeedInputCredits;
-        else if (type == METransformHaveOutput) ++m_HaveOutputCredits;
+        if (type == METransformNeedInput) {
+            ++m_NeedInputCredits;
+        } else if (type == METransformHaveOutput) {
+            // Consume IMMEDIATELY: the encoder refuses further NeedInput until
+            // this is picked up, so deferring it deadlocks the whole pipeline
+            // into a timeout-per-frame crawl.
+            HandleOutputEvent();
+        }
         // Anything else (drain/marker notifications) is ignorable here.
     }
 }
@@ -274,9 +272,7 @@ void Encoder::CacheSequenceHeader() {
     }
 }
 
-bool Encoder::DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe, DWORD timeoutMs) {
-    if (!WaitForEvent(METransformHaveOutput, timeoutMs)) return false;
-
+void Encoder::HandleOutputEvent() {
     MFT_OUTPUT_DATA_BUFFER output{};
     output.dwStreamID = 0;
     DWORD status = 0;
@@ -289,17 +285,18 @@ bool Encoder::DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyfra
             newType->Release();
             CacheSequenceHeader();
         }
-        return false; // caller retries on the next frame
+        return;
     }
     if (FAILED(hr) || !output.pSample) {
         if (output.pEvents) output.pEvents->Release();
-        return false;
+        return;
     }
 
     UINT32 cleanPoint = 0;
     output.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
-    outIsKeyframe = cleanPoint != 0;
+    const bool isKeyframe = cleanPoint != 0;
 
+    std::vector<uint8_t> accessUnit;
     IMFMediaBuffer* buffer = nullptr;
     if (SUCCEEDED(output.pSample->ConvertToContiguousBuffer(&buffer)) && buffer) {
         BYTE* data = nullptr;
@@ -308,24 +305,28 @@ bool Encoder::DrainOutput(std::vector<uint8_t>& outAccessUnit, bool& outIsKeyfra
             // Keyframes must carry SPS/PPS. If the encoder did not put them
             // in-band, prepend the cached sequence header.
             bool needHeader = false;
-            if (outIsKeyframe && !m_SequenceHeader.empty() && len > 4) {
+            if (isKeyframe && !m_SequenceHeader.empty() && len > 4) {
                 const uint8_t* p = data;
                 size_t offset = (p[2] == 1) ? 3 : 4; // 00 00 01 / 00 00 00 01
                 uint8_t nalType = p[offset] & 0x1F;
                 needHeader = (nalType != 7); // 7 = SPS
             }
-            outAccessUnit.clear();
             if (needHeader) {
-                outAccessUnit.insert(outAccessUnit.end(), m_SequenceHeader.begin(), m_SequenceHeader.end());
+                accessUnit.insert(accessUnit.end(), m_SequenceHeader.begin(), m_SequenceHeader.end());
             }
-            outAccessUnit.insert(outAccessUnit.end(), data, data + len);
+            accessUnit.insert(accessUnit.end(), data, data + len);
             buffer->Unlock();
         }
         buffer->Release();
     }
     output.pSample->Release();
     if (output.pEvents) output.pEvents->Release();
-    return !outAccessUnit.empty();
+
+    if (!accessUnit.empty()) {
+        // Bound the backlog: stale non-keyframes are useless for a live mirror.
+        if (m_Ready.size() >= 4) m_Ready.pop_front();
+        m_Ready.emplace_back(std::move(accessUnit), isKeyframe);
+    }
 }
 
 bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
@@ -334,18 +335,23 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
     outIsKeyframe = false;
     if (!m_Streaming || !pBgraTexture) return false;
 
-    // Pick up a straggler AU from the previous input first - on a static
-    // desktop the next input may be 500ms away and the frame would rot here.
-    std::vector<uint8_t> straggler;
-    bool stragglerKey = false;
-    const bool gotStraggler = DrainOutput(straggler, stragglerKey, 0);
-
     ID3D11Texture2D* nv12 = nullptr;
     if (!ConvertToNv12(pBgraTexture, &nv12)) return false;
 
-    if (!WaitForEvent(METransformNeedInput, 250)) {
-        return false; // encoder busy - drop this frame rather than stall capture
+    // Wait for an input slot, servicing any encoder output that arrives in the
+    // meantime (the encoder withholds NeedInput until output is consumed).
+    PumpEvents(100, /*waitForInputCredit=*/true);
+    if (m_NeedInputCredits <= 0) {
+        // Encoder genuinely busy - hand back whatever is ready and drop this frame.
+        if (!m_Ready.empty()) {
+            outAccessUnit = std::move(m_Ready.front().first);
+            outIsKeyframe = m_Ready.front().second;
+            m_Ready.pop_front();
+            return true;
+        }
+        return false;
     }
+    --m_NeedInputCredits;
 
     if (forceKeyframe) {
         ICodecAPI* codecApi = nullptr;
@@ -373,15 +379,16 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
     sample->Release();
     if (FAILED(hr)) return false;
 
-    if (gotStraggler) {
-        outAccessUnit = std::move(straggler);
-        outIsKeyframe = stragglerKey;
-        return true;
-    }
+    // Give this frame's output a short window to land, then return whatever
+    // is ready - if it needs longer, the next call's pump picks it up
+    // (pipelining: at most one frame of extra latency).
+    if (m_Ready.empty()) PumpEvents(8, /*waitForInputCredit=*/false);
 
-    // Low-latency mode emits 1-in-1-out; a short wait keeps glass-to-glass
-    // delay tight without stalling when the encoder pipelines a frame.
-    DrainOutput(outAccessUnit, outIsKeyframe, 100);
+    if (!m_Ready.empty()) {
+        outAccessUnit = std::move(m_Ready.front().first);
+        outIsKeyframe = m_Ready.front().second;
+        m_Ready.pop_front();
+    }
     return true;
 }
 
