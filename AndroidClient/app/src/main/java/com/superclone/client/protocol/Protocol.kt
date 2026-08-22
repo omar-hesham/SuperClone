@@ -18,6 +18,7 @@ object Protocol {
     const val MSG_REJECT = 0x03
     const val MSG_VIDEO_FRAME = 0x10
     const val MSG_INPUT_EVENT = 0x20
+    const val MSG_INPUT_BATCH = 0x21
     const val MSG_PING = 0x30
     const val MSG_PONG = 0x31
     const val MSG_DISCONNECT = 0x3F
@@ -32,7 +33,17 @@ object Protocol {
     const val HELLO_SIZE = 16
     const val HELLO_ACK_SIZE = 12
     const val INPUT_SIZE = 14
+    const val INPUT_BATCH_HEADER_SIZE = 2
 
     const val CODEC_AVC = 1
     const val ROLE_CLIENT = 1
 }
+
+/** One normalized pen/touch sample as represented on the wire. */
+data class InputSample(
+    val action: Int,
+    val pointerId: Int,
+    val x: Float,
+    val y: Float,
+    val pressure: Float,
+)

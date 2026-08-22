@@ -24,6 +24,7 @@ enum MsgType : uint8_t {
     MSG_REJECT      = 0x03,
     MSG_VIDEO_FRAME = 0x10,
     MSG_INPUT_EVENT = 0x20,
+    MSG_INPUT_BATCH = 0x21,
     MSG_PING        = 0x30,
     MSG_PONG        = 0x31,
     MSG_DISCONNECT  = 0x3F,
@@ -49,6 +50,7 @@ constexpr uint16_t HEARTBEAT_DEAD_MS     = 3000;
 constexpr size_t HELLO_PAYLOAD_SIZE     = 16;
 constexpr size_t HELLO_ACK_PAYLOAD_SIZE = 12;
 constexpr size_t INPUT_PAYLOAD_SIZE     = 14;
+constexpr size_t INPUT_BATCH_HEADER_SIZE = 2;
 
 enum class TransportKind { Usb, Wifi };
 

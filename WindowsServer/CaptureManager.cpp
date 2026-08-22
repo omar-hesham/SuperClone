@@ -372,6 +372,8 @@ bool CaptureManager::CreateDuplication() {
 ID3D11Texture2D* CaptureManager::AcquireLatestFrame(UINT timeoutMs) {
     if (!m_DeskDupl) return nullptr;
 
+    m_LastAccumulatedFrames = 0;
+
     IDXGIResource* desktopResource = nullptr;
     DXGI_OUTDUPL_FRAME_INFO frameInfo;
 
@@ -395,6 +397,7 @@ ID3D11Texture2D* CaptureManager::AcquireLatestFrame(UINT timeoutMs) {
     desktopResource->Release();
 
     if (SUCCEEDED(hr) && acquired) {
+        m_LastAccumulatedFrames = frameInfo.AccumulatedFrames;
         // Copy BEFORE ReleaseFrame - afterwards the surface may be reused.
         m_DeviceContext->CopyResource(m_CopyTex, acquired);
         acquired->Release();
