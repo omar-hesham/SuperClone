@@ -12,6 +12,9 @@ static inline void Store32(uint8_t* p, uint32_t v) {
 static inline uint32_t Load32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
+static inline uint16_t Load16(const uint8_t* p) {
+    return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
 static inline void Store16(uint8_t* p, uint16_t v) {
     p[0] = uint8_t(v >> 8); p[1] = uint8_t(v);
 }
@@ -20,6 +23,16 @@ static inline float LoadF32(const uint8_t* p) {
     float f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
+}
+
+static inline InputEvent LoadInputEvent(const uint8_t* p) {
+    InputEvent ev;
+    ev.action = p[0];
+    ev.pointerId = p[1];
+    ev.x = LoadF32(p + 2);
+    ev.y = LoadF32(p + 6);
+    ev.pressure = LoadF32(p + 10);
+    return ev;
 }
 
 bool SendAll(SOCKET s, const uint8_t* data, size_t len) {
@@ -189,6 +202,24 @@ void ProtocolSession::ReaderLoop() {
     FrameHeader header;
     std::vector<uint8_t> payload;
     std::string closeReason = "peer disconnected";
+    uint64_t inputMessages = 0;
+    uint64_t inputSamples = 0;
+    uint16_t maxInputBatch = 0;
+
+    auto recordInputMessage = [&](uint16_t samples) {
+        ++inputMessages;
+        inputSamples += samples;
+        if (samples > maxInputBatch) maxInputBatch = samples;
+        if (inputMessages >= 120) {
+            std::cout << "[input-wire] messages=" << inputMessages
+                      << " samples=" << inputSamples
+                      << " avg=" << (double(inputSamples) / inputMessages)
+                      << " max-batch=" << maxInputBatch << std::endl;
+            inputMessages = 0;
+            inputSamples = 0;
+            maxInputBatch = 0;
+        }
+    };
 
     while (!m_Closed.load()) {
         if (!RecvFrame(m_Socket, header, payload)) break;
@@ -200,13 +231,27 @@ void ProtocolSession::ReaderLoop() {
                 closeReason = "malformed input event";
                 goto done;
             }
-            InputEvent ev;
-            ev.action = payload[0];
-            ev.pointerId = payload[1];
-            ev.x = LoadF32(payload.data() + 2);
-            ev.y = LoadF32(payload.data() + 6);
-            ev.pressure = LoadF32(payload.data() + 10);
+            InputEvent ev = LoadInputEvent(payload.data());
             if (m_OnInput) m_OnInput(ev);
+            recordInputMessage(1);
+            break;
+        }
+        case MSG_INPUT_BATCH: {
+            if (payload.size() < INPUT_BATCH_HEADER_SIZE) {
+                closeReason = "malformed input batch";
+                goto done;
+            }
+            const uint16_t count = Load16(payload.data());
+            const size_t expected = INPUT_BATCH_HEADER_SIZE + size_t(count) * INPUT_PAYLOAD_SIZE;
+            if (count == 0 || payload.size() != expected) {
+                closeReason = "malformed input batch";
+                goto done;
+            }
+            const uint8_t* sample = payload.data() + INPUT_BATCH_HEADER_SIZE;
+            for (uint16_t i = 0; i < count; ++i, sample += INPUT_PAYLOAD_SIZE) {
+                if (m_OnInput) m_OnInput(LoadInputEvent(sample));
+            }
+            recordInputMessage(count);
             break;
         }
         case MSG_PING: {

@@ -2,6 +2,7 @@ package com.superclone.client.connection
 
 import android.util.Log
 import com.superclone.client.protocol.ProtocolSession
+import com.superclone.client.protocol.InputSample
 import com.superclone.client.transport.Transport
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -46,6 +47,10 @@ class ConnectionManager(
 
     fun sendInput(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float) {
         session?.takeIf { it.isAlive }?.sendInput(action, pointerId, x, y, pressure)
+    }
+
+    fun sendInputBatch(samples: List<InputSample>) {
+        session?.takeIf { it.isAlive }?.sendInputBatch(samples)
     }
 
     private fun loop() {

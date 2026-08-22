@@ -28,6 +28,10 @@ public:
     // a static desktop needs re-encoding of this). Null until a frame arrived.
     ID3D11Texture2D* LatestFrame() const { return m_HasFrame ? m_ComposedTex : nullptr; }
 
+    // DXGI reports how many desktop presents accumulated since the previous
+    // acquisition. Values above one prove the consumer missed source frames.
+    UINT LastAccumulatedFrames() const { return m_LastAccumulatedFrames; }
+
     // Re-draws the cursor onto the last frame when it moved over an otherwise
     // static desktop (which produces no duplication frame at all). Returns
     // true when the picture changed and should be re-encoded.
@@ -67,6 +71,7 @@ private:
     LONG m_OriginX = 0;
     LONG m_OriginY = 0;
     bool m_HasFrame = false;
+    UINT m_LastAccumulatedFrames = 0;
 
     // Composites the duplication mouse pointer into m_CopyTex (additive).
     CursorCompositor m_Cursor;

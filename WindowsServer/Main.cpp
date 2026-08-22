@@ -4,6 +4,7 @@
 #include <atomic>
 #include <vector>
 #include <cstring>
+#include <algorithm>
 #include "CaptureManager.h"
 #include "Encoder.h"
 #include "Protocol.h"
@@ -143,16 +144,32 @@ int main(int argc, char* argv[]) {
     const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
     auto nextFrame = std::chrono::steady_clock::now();
     auto lastEncode = std::chrono::steady_clock::now() - frameInterval;
+    auto nextEncodeDue = std::chrono::steady_clock::now();
     bool pendingDirty = false;  // a captured change still waiting for the fps gate
+    bool sessionWasActive = false;
     uint64_t statFrames = 0, statBytes = 0;
-    uint64_t statEncodeUs = 0, statSendUs = 0;   // per-stage cost, printed with the fps line
+    uint64_t statEncodeCalls = 0, statEncodeUs = 0, statSendUs = 0;
+    uint64_t statCaptureAcquires = 0, statCaptureTimeouts = 0, statSourcePresents = 0;
+    uint64_t statPacingWaits = 0, statPacingWaitUs = 0, statKeepalives = 0;
     auto statWindowStart = std::chrono::steady_clock::now();
 
     while (g_Running) {
         if (!connectionMgr.HasActiveSession()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             nextFrame = std::chrono::steady_clock::now();
+            sessionWasActive = false;
             continue;
+        }
+
+        if (!sessionWasActive) {
+            const auto now = std::chrono::steady_clock::now();
+            sessionWasActive = true;
+            pendingDirty = false;
+            nextEncodeDue = now;
+            statWindowStart = now;
+            statFrames = statBytes = statEncodeCalls = statEncodeUs = statSendUs = 0;
+            statCaptureAcquires = statCaptureTimeouts = statSourcePresents = 0;
+            statPacingWaits = statPacingWaitUs = statKeepalives = 0;
         }
 
         if (testPattern) {
@@ -175,12 +192,15 @@ int main(int argc, char* argv[]) {
             // into ~160ms per frame (~6fps). The fps cap below does the pacing.
             ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(8);
             if (frame) {
+                ++statCaptureAcquires;
+                statSourcePresents += std::max(1u, captureMgr.LastAccumulatedFrames());
                 // A change arrived. If the fps gate suppresses it we must NOT
                 // forget it: duplication is change-driven, so the suppressed
                 // frame would otherwise wait for the 500ms keepalive - the
                 // single worst source of perceived lag.
                 pendingDirty = true;
             } else {
+                ++statCaptureTimeouts;
                 // A cursor moving over an otherwise static desktop produces no
                 // duplication frame at all - repaint it ourselves so the mirror
                 // does not look frozen.
@@ -190,24 +210,47 @@ int main(int argc, char* argv[]) {
 
             if (frame) {
                 // Cap to the negotiated fps (the monitor may refresh at 75Hz+).
-                // Static desktops still get a keepalive re-encode so a fresh
-                // session is not left staring at a black screen.
+                // When a changed frame arrives just before the deadline, wait
+                // only the precise remainder HERE. The old loop deferred it,
+                // then paid another fixed 8ms AcquireNextFrame timeout before
+                // reconsidering it, turning ~60Hz jitter into ~43fps output.
                 auto now = std::chrono::steady_clock::now();
-                const bool due = now - lastEncode >= frameInterval - std::chrono::milliseconds(2);
                 const bool keepalive = !pendingDirty &&
                     now - lastEncode >= std::chrono::milliseconds(500);
-                if ((pendingDirty && due) || keepalive) {
+                if (pendingDirty && now < nextEncodeDue) {
+                    const auto waitStarted = now;
+                    std::this_thread::sleep_until(nextEncodeDue);
+                    now = std::chrono::steady_clock::now();
+                    ++statPacingWaits;
+                    statPacingWaitUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        now - waitStarted).count());
+                }
+                if (pendingDirty || keepalive) {
                     bool force = connectionMgr.ConsumeKeyframeRequest();
                     std::vector<uint8_t> encoded;
                     bool isKeyframe = false;
-                    if (encoder.EncodeFrame(frame, force, encoded, isKeyframe)) {
+                    const auto encodeStarted = std::chrono::steady_clock::now();
+                    const bool accepted = encoder.EncodeFrame(frame, force, encoded, isKeyframe);
+                    const auto encodeFinished = std::chrono::steady_clock::now();
+                    ++statEncodeCalls;
+                    statEncodeUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        encodeFinished - encodeStarted).count());
+                    if (accepted) {
                         pendingDirty = false;
-                        lastEncode = now; // only once the frame really entered the encoder
+                        lastEncode = encodeFinished; // only once the frame really entered the encoder
+                        nextEncodeDue = encodeFinished + frameInterval;
+                        if (keepalive) ++statKeepalives;
                         if (!encoded.empty()) {
-                            connectionMgr.SendVideoFrame(encoded.data(), encoded.size(),
-                                                         isKeyframe ? FLAG_VIDEO_CONFIG : 0);
-                            statFrames++;
-                            statBytes += encoded.size();
+                            const auto sendStarted = std::chrono::steady_clock::now();
+                            const bool sent = connectionMgr.SendVideoFrame(
+                                encoded.data(), encoded.size(), isKeyframe ? FLAG_VIDEO_CONFIG : 0);
+                            const auto sendFinished = std::chrono::steady_clock::now();
+                            statSendUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                sendFinished - sendStarted).count());
+                            if (sent) {
+                                statFrames++;
+                                statBytes += encoded.size();
+                            }
                         }
                     }
                 }
@@ -216,15 +259,32 @@ int main(int argc, char* argv[]) {
             auto now = std::chrono::steady_clock::now();
             if (now - statWindowStart >= std::chrono::seconds(5)) {
                 double secs = std::chrono::duration<double>(now - statWindowStart).count();
-                const double n = statFrames ? double(statFrames) : 1.0;
+                const double encodedN = statEncodeCalls ? double(statEncodeCalls) : 1.0;
+                const double sentN = statFrames ? double(statFrames) : 1.0;
+                const uint64_t coalesced = statSourcePresents > statCaptureAcquires
+                    ? statSourcePresents - statCaptureAcquires : 0;
                 std::cout << "[video] " << statFrames / secs << " fps, "
                           << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s"
-                          << " | encode " << (statEncodeUs / n) / 1000.0 << "ms"
-                          << ", send " << (statSendUs / n) / 1000.0 << "ms" << std::endl;
+                          << " | capture " << statCaptureAcquires / secs << "/s"
+                          << " source " << statSourcePresents / secs << "/s"
+                          << " coalesced=" << coalesced
+                          << " timeouts=" << statCaptureTimeouts
+                          << " | pacing-waits=" << statPacingWaits
+                          << " avg=" << (statPacingWaits ? statPacingWaitUs / statPacingWaits : 0) / 1000.0 << "ms"
+                          << " keepalive=" << statKeepalives
+                          << " | encode " << (statEncodeUs / encodedN) / 1000.0 << "ms"
+                          << ", send " << (statSendUs / sentN) / 1000.0 << "ms" << std::endl;
                 statFrames = 0;
                 statBytes = 0;
+                statEncodeCalls = 0;
                 statEncodeUs = 0;
                 statSendUs = 0;
+                statCaptureAcquires = 0;
+                statCaptureTimeouts = 0;
+                statSourcePresents = 0;
+                statPacingWaits = 0;
+                statPacingWaitUs = 0;
+                statKeepalives = 0;
                 statWindowStart = now;
             }
         }

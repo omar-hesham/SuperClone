@@ -21,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.superclone.client.connection.ConnectionManager
 import com.superclone.client.connection.ConnectionState
 import com.superclone.client.protocol.Protocol
+import com.superclone.client.protocol.InputSample
 import com.superclone.client.transport.Transport
 import com.superclone.client.transport.UsbAdbTransport
 import com.superclone.client.transport.WifiTransport
@@ -32,7 +33,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var statusText: TextView
     private lateinit var prefs: SharedPreferences
     private var connectionManager: ConnectionManager? = null
-    private var videoDecoder: VideoDecoder? = null
+    @Volatile private var videoDecoder: VideoDecoder? = null
+    @Volatile private var surfaceActive = false
     private val decoderLock = Any()
     private var negotiatedWidth = 2456  // MatePad 11.5 native panel
     private var negotiatedHeight = 1600
@@ -101,6 +103,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceActive = true
         val manager = ConnectionManager(
             transportsProvider = {
                 val transports = mutableListOf<Transport>(UsbAdbTransport())
@@ -141,10 +144,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (n % 60 == 0L) updateStatus("Transport test: $n frames received", visible = true)
                         return
                     }
-                    // decodeFrame stays INSIDE the lock: releasing the codec
-                    // concurrently with an in-flight decode is a native
-                    // use-after-free on several vendor HALs (Huawei included).
+                    // ProtocolSession invokes this on its ordered decoder
+                    // worker, never its socket reader. decodeFrame stays INSIDE
+                    // the lock: concurrent codec release is a native UAF on
+                    // several vendor HALs (Huawei included).
+                    if (!surfaceActive) return
                     synchronized(decoderLock) {
+                        if (!surfaceActive) return
                         val decoder = videoDecoder ?: VideoDecoder(
                             surfaceView.holder.surface, negotiatedWidth, negotiatedHeight)
                             .also { it.start(); videoDecoder = it }
@@ -159,6 +165,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceActive = false
         val manager = connectionManager
         connectionManager = null
         teardownExecutor.execute { manager?.stop() }
@@ -173,6 +180,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun stopDecoder() {
+        // Signal first so a lossless input-buffer retry can leave before this
+        // thread waits on the Huawei HAL safety lock.
+        videoDecoder?.requestStop()
         synchronized(decoderLock) {
             videoDecoder?.stop()
             videoDecoder = null
@@ -231,17 +241,35 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return -1
     }
 
-    /** Maps a point in window coordinates to 0..1 over the letterboxed video. */
-    private fun sendPoint(action: Int, pointerId: Int, wx: Float, wy: Float, pressure: Float) {
+    private data class SurfaceMapping(
+        val originX: Float,
+        val originY: Float,
+        val width: Float,
+        val height: Float,
+    )
+
+    private fun currentSurfaceMapping(): SurfaceMapping {
         surfaceView.getLocationInWindow(surfaceLocation)
         window.decorView.getLocationInWindow(windowLocation)
         val originX = (surfaceLocation[0] - windowLocation[0]).toFloat()
         val originY = (surfaceLocation[1] - windowLocation[1]).toFloat()
         val w = surfaceView.width.coerceAtLeast(1).toFloat()
         val h = surfaceView.height.coerceAtLeast(1).toFloat()
-        val nx = ((wx - originX) / w).coerceIn(0f, 1f)
-        val ny = ((wy - originY) / h).coerceIn(0f, 1f)
-        connectionManager?.sendInput(action, pointerId, nx, ny, pressure)
+        return SurfaceMapping(originX, originY, w, h)
+    }
+
+    /** Maps a window point to one normalized protocol sample. */
+    private fun mapPoint(
+        mapping: SurfaceMapping,
+        action: Int,
+        pointerId: Int,
+        wx: Float,
+        wy: Float,
+        pressure: Float,
+    ): InputSample {
+        val nx = ((wx - mapping.originX) / mapping.width).coerceIn(0f, 1f)
+        val ny = ((wy - mapping.originY) / mapping.height).coerceIn(0f, 1f)
+        return InputSample(action, pointerId, nx, ny, pressure)
     }
 
     /** Pen proximity: moves the Windows brush cursor without drawing. */
@@ -250,11 +278,22 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val si = stylusIndex(ev)
             if (si < 0) return super.onGenericMotionEvent(ev)
             lastStylusAtMs = android.os.SystemClock.elapsedRealtime()
+            val pointerId = ev.getPointerId(si)
+            val mapping = currentSurfaceMapping()
             when (ev.actionMasked) {
-                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
-                    sendPoint(4 /*HOVER*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
-                MotionEvent.ACTION_HOVER_EXIT ->
-                    sendPoint(5 /*HOVER_EXIT*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    val samples = ArrayList<InputSample>(ev.historySize + 1)
+                    for (i in 0 until ev.historySize) {
+                        samples.add(mapPoint(mapping, 4 /*HOVER*/, pointerId,
+                            ev.getHistoricalX(si, i), ev.getHistoricalY(si, i), 0f))
+                    }
+                    samples.add(mapPoint(mapping, 4 /*HOVER*/, pointerId,
+                        ev.getX(si), ev.getY(si), 0f))
+                    connectionManager?.sendInputBatch(samples)
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> connectionManager?.sendInputBatch(listOf(
+                    mapPoint(mapping, 5 /*HOVER_EXIT*/, pointerId,
+                        ev.getX(si), ev.getY(si), 0f)))
             }
             return true
         }
@@ -281,17 +320,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
 
             val pointerId = ev.getPointerId(idx)
-            // Forward every batched historical sample - sending only the final
-            // point per MOVE turns a smooth stroke into sparse, laggy segments.
+            val mapping = currentSurfaceMapping()
+            // Preserve every historical sample, but serialize this entire
+            // MotionEvent once so stale coordinates cannot become a burst of
+            // separate TCP writes ahead of the current pen position.
+            val samples = ArrayList<InputSample>(ev.historySize + 1)
             if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
                 for (i in 0 until ev.historySize) {
-                    sendPoint(2, pointerId,
+                    samples.add(mapPoint(mapping, 2, pointerId,
                         ev.getHistoricalX(idx, i), ev.getHistoricalY(idx, i),
-                        mapPressure(ev.getHistoricalPressure(idx, i)))
+                        mapPressure(ev.getHistoricalPressure(idx, i))))
                 }
             }
-            sendPoint(ev.actionMasked, pointerId, ev.getX(idx), ev.getY(idx),
-                      mapPressure(ev.getPressure(idx)))
+            samples.add(mapPoint(mapping, ev.actionMasked, pointerId,
+                ev.getX(idx), ev.getY(idx), mapPressure(ev.getPressure(idx))))
+            connectionManager?.sendInputBatch(samples)
         }
         return super.onTouchEvent(event)
     }

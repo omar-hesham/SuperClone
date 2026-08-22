@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import com.superclone.client.protocol.Protocol
 import java.nio.ByteBuffer
 
 class VideoDecoder(private val surface: Surface, private val width: Int, private val height: Int) {
@@ -12,8 +13,10 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     private var decoder: MediaCodec? = null
     private var isConfigured = false
     private var seenKeyframe = false
+    @Volatile private var stopRequested = false
 
     fun start() {
+        stopRequested = false
         // Vendor codecs (Huawei included) can reject optional keys at configure
         // time, so walk a ladder from full-featured to bare. A failed configure
         // can poison the codec instance - recreate it per attempt.
@@ -23,7 +26,7 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                 if (attempt <= 1) {
                     // Oversized IDRs overflow heuristic input buffers and leak
                     // the dequeued index - a permanent black screen.
-                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Protocol.MAX_VIDEO_PAYLOAD)
                     // Realtime priority + high operating rate discourage the
                     // codec from buffering frames it could render now.
                     format.setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -63,34 +66,47 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     private var statCount = 0
     private var statDecodeNs = 0L
     private var statInWaitNs = 0L
+    private var statRendered = 0
+    private var statDroppedOutput = 0
 
     fun decodeFrame(accessUnit: ByteArray, isConfig: Boolean) {
         val codec = decoder ?: return
-        if (!isConfigured) return
+        if (!isConfigured || stopRequested) return
         val tStart = System.nanoTime()
 
         if (!seenKeyframe) {
             if (!isConfig) return // drop-until-keyframe
-            seenKeyframe = true
         }
 
         try {
-            val tIn0 = System.nanoTime()
-            val inIndex = codec.dequeueInputBuffer(10_000)
-            statInWaitNs += System.nanoTime() - tIn0
-            if (inIndex >= 0) {
+            // Admission is lossless while the session is alive. A 10ms miss is
+            // codec backpressure, not permission to discard an H.264 reference
+            // AU. Retry, and split only if a vendor exposes a smaller buffer
+            // than the configured MAX_INPUT_SIZE.
+            var offset = 0
+            val ptsUs = System.nanoTime() / 1000
+            while (offset < accessUnit.size && !stopRequested) {
+                val tIn0 = System.nanoTime()
+                val inIndex = codec.dequeueInputBuffer(10_000)
+                statInWaitNs += System.nanoTime() - tIn0
+                if (inIndex < 0) continue
+
                 val buffer: ByteBuffer? = codec.getInputBuffer(inIndex)
                 buffer?.clear()
-                if (buffer == null || buffer.remaining() < accessUnit.size) {
-                    // Return the index (empty) instead of leaking it, drop the frame.
-                    Log.w(tag, "Access unit ${accessUnit.size}B exceeds input buffer - dropped")
+                if (buffer == null || buffer.remaining() == 0) {
+                    // Always return a dequeued index; retry this AU unchanged.
                     codec.queueInputBuffer(inIndex, 0, 0, 0, 0)
-                } else {
-                    buffer.put(accessUnit)
-                    val ptsUs = System.nanoTime() / 1000
-                    codec.queueInputBuffer(inIndex, 0, accessUnit.size, ptsUs, 0)
+                    continue
                 }
+
+                val chunk = minOf(buffer.remaining(), accessUnit.size - offset)
+                buffer.put(accessUnit, offset, chunk)
+                offset += chunk
+                val flags = if (offset < accessUnit.size) MediaCodec.BUFFER_FLAG_PARTIAL_FRAME else 0
+                codec.queueInputBuffer(inIndex, 0, chunk, ptsUs, flags)
             }
+            if (stopRequested) return
+            if (!seenKeyframe) seenKeyframe = true
 
             // Render only the NEWEST ready frame: submitting a backlog to the
             // Surface makes SurfaceFlinger queue stale images and adds a frame
@@ -103,9 +119,11 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                 val next = codec.dequeueOutputBuffer(info, 0)
                 if (next >= 0) {
                     codec.releaseOutputBuffer(pending, false) // stale, discard
+                    statDroppedOutput++
                     pending = next
                 } else {
                     codec.releaseOutputBuffer(pending, true)  // newest, show it
+                    statRendered++
                     break
                 }
             }
@@ -116,12 +134,20 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
         statDecodeNs += System.nanoTime() - tStart
         if (++statCount >= 120) {
             Log.i(tag, "decode avg ${statDecodeNs / statCount / 1000}us " +
-                       "(input-wait ${statInWaitNs / statCount / 1000}us) over $statCount frames")
+                       "(input-wait ${statInWaitNs / statCount / 1000}us) " +
+                       "rendered=$statRendered dropped-output=$statDroppedOutput over $statCount frames")
             statCount = 0; statDecodeNs = 0; statInWaitNs = 0
+            statRendered = 0; statDroppedOutput = 0
         }
     }
 
+    /** Lets teardown break a codec-backpressure retry before taking decoderLock. */
+    fun requestStop() {
+        stopRequested = true
+    }
+
     fun stop() {
+        stopRequested = true
         isConfigured = false
         try {
             decoder?.stop()
