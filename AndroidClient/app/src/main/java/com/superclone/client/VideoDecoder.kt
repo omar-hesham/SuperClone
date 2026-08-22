@@ -16,6 +16,10 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     fun start() {
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            // Without this, a 2200x1440 IDR can exceed the heuristic default input
+            // buffer size: put() throws AFTER dequeue, the index leaks, and after a
+            // few keyframes every input buffer is gone - permanent black screen.
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 try {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -53,9 +57,15 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
             if (inIndex >= 0) {
                 val buffer: ByteBuffer? = codec.getInputBuffer(inIndex)
                 buffer?.clear()
-                buffer?.put(accessUnit)
-                val ptsUs = System.nanoTime() / 1000
-                codec.queueInputBuffer(inIndex, 0, accessUnit.size, ptsUs, 0)
+                if (buffer == null || buffer.remaining() < accessUnit.size) {
+                    // Return the index (empty) instead of leaking it, drop the frame.
+                    Log.w(tag, "Access unit ${accessUnit.size}B exceeds input buffer - dropped")
+                    codec.queueInputBuffer(inIndex, 0, 0, 0, 0)
+                } else {
+                    buffer.put(accessUnit)
+                    val ptsUs = System.nanoTime() / 1000
+                    codec.queueInputBuffer(inIndex, 0, accessUnit.size, ptsUs, 0)
+                }
             }
 
             val info = MediaCodec.BufferInfo()

@@ -33,7 +33,7 @@ class ConnectionManager(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        thread = Thread({ loop() }, "scln-connmgr").also { it.start() }
+        thread = Thread({ loop() }, "scln-connmgr").apply { isDaemon = true }.also { it.start() }
     }
 
     fun stop() {
@@ -64,6 +64,14 @@ class ConnectionManager(
                     continue
                 }
 
+                // stop() can land while we were blocked inside connect() (up to 3s)
+                // or handshake() (up to 5s) - without these re-checks the worker
+                // would adopt a ghost session streaming into a dead Activity.
+                if (!running.get()) {
+                    try { socket.close() } catch (_: Exception) {}
+                    return
+                }
+
                 val s = ProtocolSession(socket) { flags, seq, payload ->
                     listener.onVideoFrame(flags, seq, payload)
                 }
@@ -71,8 +79,17 @@ class ConnectionManager(
                     s.close("handshake failed")
                     continue
                 }
+                if (!running.get()) {
+                    s.close("stopped during handshake")
+                    return
+                }
 
                 session = s
+                if (!running.get()) { // stop() raced the assignment above
+                    s.close("stopped")
+                    session = null
+                    return
+                }
                 listener.onConnected(transport.name, s.negotiatedWidth, s.negotiatedHeight, s.negotiatedFps)
                 listener.onState(ConnectionState.STREAMING, transport.name)
 

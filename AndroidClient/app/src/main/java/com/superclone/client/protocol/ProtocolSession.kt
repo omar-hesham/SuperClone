@@ -1,5 +1,6 @@
 package com.superclone.client.protocol
 
+import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -27,7 +28,9 @@ class ProtocolSession(
     private val writeQueue = LinkedBlockingQueue<ByteArray>(256)
 
     @Volatile var closeReason: String = "closed"; private set
-    @Volatile private var lastRxMs = System.currentTimeMillis()
+    // Monotonic clock: Huawei's aggressive wall-clock sync would otherwise fake
+    // heartbeat timeouts (or extend the dead-window) on a healthy link.
+    @Volatile private var lastRxMs = SystemClock.elapsedRealtime()
     private var heartbeatMs = 1000L
     private var deadMs = 3000L
 
@@ -80,7 +83,7 @@ class ProtocolSession(
             deadMs = readShort(payload, 10).toLong()
 
             socket.soTimeout = 0 // watchdog owns liveness from here on
-            lastRxMs = System.currentTimeMillis()
+            lastRxMs = SystemClock.elapsedRealtime()
             Log.d(tag, "Handshake OK: ${negotiatedWidth}x${negotiatedHeight}@${negotiatedFps}, hb=$heartbeatMs/$deadMs")
             true
         } catch (e: Exception) {
@@ -90,10 +93,11 @@ class ProtocolSession(
     }
 
     fun start() {
-        Thread({ readerLoop() }, "scln-reader").start()
-        Thread({ writerLoop() }, "scln-writer").start()
-        Thread({ pingerLoop() }, "scln-pinger").start()
-        Thread({ watchdogLoop() }, "scln-watchdog").start()
+        // Daemon: a leaked session must never keep the process alive.
+        Thread({ readerLoop() }, "scln-reader").apply { isDaemon = true }.start()
+        Thread({ writerLoop() }, "scln-writer").apply { isDaemon = true }.start()
+        Thread({ pingerLoop() }, "scln-pinger").apply { isDaemon = true }.start()
+        Thread({ watchdogLoop() }, "scln-watchdog").apply { isDaemon = true }.start()
     }
 
     /** Coordinates are normalized 0..1 relative to the client surface. */
@@ -106,12 +110,17 @@ class ProtocolSession(
         writeInt(payload, 10, pressure.toRawBits())
         val frame = buildFrame(Protocol.MSG_INPUT_EVENT, 0, 0, payload)
 
-        // Never drop DOWN/UP/CANCEL; MOVE may be coalesced away under congestion.
+        // MOVE may be coalesced away under congestion. DOWN/UP/CANCEL get a
+        // short bounded wait - never an unbounded put(), because this is called
+        // from the UI thread and a full queue means the link is dying anyway
+        // (the watchdog will reap it).
         if (action == 2 /* ACTION_MOVE */) {
             writeQueue.offer(frame)
         } else {
             try {
-                writeQueue.put(frame)
+                if (!writeQueue.offer(frame, 50, TimeUnit.MILLISECONDS)) {
+                    Log.w(tag, "Input queue full - dropped non-MOVE action $action")
+                }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -151,11 +160,13 @@ class ProtocolSession(
                 if (payloadLen > maxLen) { close("oversized frame"); return }
                 val payload = ByteArray(payloadLen)
                 input.readFully(payload)
-                lastRxMs = System.currentTimeMillis()
+                lastRxMs = SystemClock.elapsedRealtime()
 
                 when (type) {
                     Protocol.MSG_VIDEO_FRAME -> onVideoFrame(flags, seq, payload)
-                    Protocol.MSG_PING -> writeQueue.offer(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
+                    // put(), not offer(): dropping PONGs under congestion would get
+                    // a slow-but-alive link reaped by the server's 3s dead-timer.
+                    Protocol.MSG_PING -> writeQueue.put(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
                     Protocol.MSG_PONG -> {}
                     Protocol.MSG_REJECT -> { close("rejected by server"); return }
                     Protocol.MSG_DISCONNECT -> { close("server disconnected"); return }
@@ -185,9 +196,9 @@ class ProtocolSession(
                 Thread.sleep(heartbeatMs)
                 if (closed.get()) return
                 val ts = ByteArray(8)
-                val now = System.currentTimeMillis()
+                val now = System.currentTimeMillis() // payload timestamp only; nothing consumes it
                 for (i in 0..7) ts[i] = (now shr ((7 - i) * 8)).toByte()
-                writeQueue.offer(buildFrame(Protocol.MSG_PING, 0, 0, ts))
+                writeQueue.put(buildFrame(Protocol.MSG_PING, 0, 0, ts))
             }
         } catch (_: InterruptedException) {
         }
@@ -197,7 +208,7 @@ class ProtocolSession(
         try {
             while (!closed.get()) {
                 Thread.sleep(500)
-                if (System.currentTimeMillis() - lastRxMs > deadMs) {
+                if (SystemClock.elapsedRealtime() - lastRxMs > deadMs) {
                     close("heartbeat timeout")
                     return
                 }

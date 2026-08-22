@@ -2,6 +2,7 @@ package com.superclone.client
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.os.Bundle
 import android.text.InputType
@@ -21,20 +22,27 @@ import com.superclone.client.protocol.Protocol
 import com.superclone.client.transport.Transport
 import com.superclone.client.transport.UsbAdbTransport
 import com.superclone.client.transport.WifiTransport
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusText: TextView
+    private lateinit var prefs: SharedPreferences
     private var connectionManager: ConnectionManager? = null
     private var videoDecoder: VideoDecoder? = null
     private val decoderLock = Any()
     private var negotiatedWidth = 2200
     private var negotiatedHeight = 1440
     private var syntheticCount = 0L
+    // Manager teardown blocks up to join(1500) - never on the UI thread (ANR).
+    private val teardownExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "scln-teardown").apply { isDaemon = true }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("superclone", MODE_PRIVATE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val root = FrameLayout(this)
@@ -70,7 +78,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val prefs = getSharedPreferences("superclone", MODE_PRIVATE)
         val manager = ConnectionManager(
             transportsProvider = {
                 val transports = mutableListOf<Transport>(UsbAdbTransport())
@@ -110,11 +117,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (n % 60 == 0L) updateStatus("Transport test: $n frames received", visible = true)
                         return
                     }
-                    val decoder = synchronized(decoderLock) {
-                        videoDecoder ?: VideoDecoder(surfaceView.holder.surface, negotiatedWidth, negotiatedHeight)
+                    // decodeFrame stays INSIDE the lock: releasing the codec
+                    // concurrently with an in-flight decode is a native
+                    // use-after-free on several vendor HALs (Huawei included).
+                    synchronized(decoderLock) {
+                        val decoder = videoDecoder ?: VideoDecoder(
+                            surfaceView.holder.surface, negotiatedWidth, negotiatedHeight)
                             .also { it.start(); videoDecoder = it }
+                        decoder.decodeFrame(payload, flags and Protocol.FLAG_VIDEO_CONFIG != 0)
                     }
-                    decoder.decodeFrame(payload, flags and Protocol.FLAG_VIDEO_CONFIG != 0)
                 }
             })
         connectionManager = manager
@@ -124,9 +135,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        connectionManager?.stop()
+        val manager = connectionManager
         connectionManager = null
+        teardownExecutor.execute { manager?.stop() }
+        // Decoder teardown stays synchronous: the surface is invalid once we
+        // return, and the lock guarantees no decode is in flight afterwards.
         stopDecoder()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        teardownExecutor.shutdown()
     }
 
     private fun stopDecoder() {
@@ -156,7 +175,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun showWifiDialog() {
-        val prefs = getSharedPreferences("superclone", MODE_PRIVATE)
         val field = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT
             hint = "PC IP address, e.g. 192.168.1.10"

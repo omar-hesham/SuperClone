@@ -58,6 +58,7 @@ private:
     std::shared_ptr<ProtocolSession> m_Active;
     std::atomic<bool> m_NeedKeyframe{ false };
     std::atomic<bool> m_Running{ false };
+    std::atomic<int> m_PendingHandshakes{ 0 }; // detached HandleAccepted threads in flight
 };
 
 } // namespace superclone

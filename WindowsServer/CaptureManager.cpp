@@ -21,29 +21,47 @@ bool CaptureManager::Initialize() {
         return false;
     }
 
-    // 2. Get DXGI Device
+    // 2. Get DXGI Device (every step checked: EnumOutputs(0) legitimately fails
+    // on headless/RDP sessions and must fall back gracefully, not crash)
     IDXGIDevice* dxgiDevice = nullptr;
     hr = m_Device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
-    
+    if (FAILED(hr) || !dxgiDevice) {
+        Cleanup();
+        return false;
+    }
+
     IDXGIAdapter* dxgiAdapter = nullptr;
-    dxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&dxgiAdapter);
+    hr = dxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&dxgiAdapter);
+    dxgiDevice->Release();
+    if (FAILED(hr) || !dxgiAdapter) {
+        Cleanup();
+        return false;
+    }
 
     IDXGIOutput* dxgiOutput = nullptr;
-    dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+    hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+    dxgiAdapter->Release();
+    if (FAILED(hr) || !dxgiOutput) {
+        std::cerr << "No active display output (headless/RDP session?)" << std::endl;
+        Cleanup();
+        return false;
+    }
 
     IDXGIOutput1* dxgiOutput1 = nullptr;
-    dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&dxgiOutput1);
+    hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&dxgiOutput1);
+    dxgiOutput->Release();
+    if (FAILED(hr) || !dxgiOutput1) {
+        Cleanup();
+        return false;
+    }
 
     // 3. Duplicate Output
     hr = dxgiOutput1->DuplicateOutput(m_Device, &m_DeskDupl);
-
     dxgiOutput1->Release();
-    dxgiOutput->Release();
-    dxgiAdapter->Release();
-    dxgiDevice->Release();
 
     if (FAILED(hr)) {
         std::cerr << "Failed to duplicate output. Is running on proper GPU?" << std::endl;
+        Cleanup();
         return false;
     }
 

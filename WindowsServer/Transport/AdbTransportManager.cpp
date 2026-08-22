@@ -77,18 +77,21 @@ bool AdbTransportManager::InstallReverse(const std::string& serial) {
 void AdbTransportManager::MonitorLoop() {
     // Reuse a healthy running server; start one only if absent (start-server
     // is a no-op when the daemon already runs, so this is safe for Android Studio).
-    RunAdbCommand(m_AdbPath, L"start-server", 10000);
+    // captureOutput=false: the spawned daemon would inherit a capture pipe and hang us.
+    if (!m_Running) return;
+    RunAdbCommand(m_AdbPath, L"start-server", 10000, /*captureOutput=*/false);
 
     int consecutiveFailures = 0;
 
     while (m_Running) {
         AdbResult r = RunAdbCommand(m_AdbPath, L"devices", 5000);
+        if (!m_Running) return;
 
         if (!r.launched || r.timedOut) {
             if (++consecutiveFailures == 3) {
                 // Recovery ladder step 1: try to (re)start the daemon. We never
                 // run kill-server automatically - that would disrupt other tools.
-                RunAdbCommand(m_AdbPath, L"start-server", 10000);
+                RunAdbCommand(m_AdbPath, L"start-server", 10000, /*captureOutput=*/false);
             }
         } else {
             consecutiveFailures = 0;

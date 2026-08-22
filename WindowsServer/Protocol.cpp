@@ -90,6 +90,10 @@ bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_
         SendReject(REJECT_VERSION_MISMATCH);
         return false;
     }
+    if (payload[6] != 1 /*role: client*/ || payload[7] != 1 /*codec: AVC*/) {
+        SendReject(REJECT_VERSION_MISMATCH);
+        return false;
+    }
 
     uint8_t ack[HELLO_ACK_PAYLOAD_SIZE];
     ack[0] = PROTO_VER_MAJOR;
@@ -111,9 +115,23 @@ bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_
 }
 
 void ProtocolSession::Start(InputCallback onInput, ClosedCallback onClosed) {
-    m_OnInput = std::move(onInput);
-    m_OnClosed = std::move(onClosed);
-    m_Started = true;
+    bool alreadyClosed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_CloseMutex);
+        if (m_Closed.load()) {
+            alreadyClosed = true; // Close() ran before callbacks existed
+        } else {
+            m_OnInput = std::move(onInput);
+            m_OnClosed = std::move(onClosed);
+            m_Started = true;
+        }
+    }
+    if (alreadyClosed) {
+        // Deliver the closed notification Close() could not (exactly-once:
+        // the callback was never installed, so Close() found it null).
+        if (onClosed) onClosed(shared_from_this(), "closed before start");
+        return;
+    }
     m_LastRxTick = GetTickCount64();
 
     auto self = shared_from_this();
@@ -147,6 +165,7 @@ bool ProtocolSession::SendVideo(const uint8_t* data, size_t len, uint8_t flags) 
 void ProtocolSession::SendReject(uint8_t reason) {
     std::lock_guard<std::mutex> lock(m_SendMutex);
     SendFrameLocked(MSG_REJECT, 0, &reason, 1);
+    shutdown(m_Socket, SD_SEND); // flush a FIN so the reject reliably reaches the peer
 }
 
 void ProtocolSession::Close(const std::string& reason) {
@@ -154,12 +173,16 @@ void ProtocolSession::Close(const std::string& reason) {
     if (!m_Closed.compare_exchange_strong(expected, true)) return;
 
     shutdown(m_Socket, SD_BOTH); // unblocks the reader thread
+
+    // Take the callback under the lock, call it outside: exactly-once versus
+    // the late-Start path, and no callback runs while we hold m_CloseMutex.
+    ClosedCallback cb;
     {
         std::lock_guard<std::mutex> lock(m_CloseMutex);
-        if (m_Started && m_OnClosed) {
-            m_OnClosed(shared_from_this(), reason);
-        }
+        cb = std::move(m_OnClosed);
+        m_OnClosed = nullptr;
     }
+    if (cb) cb(shared_from_this(), reason);
 }
 
 void ProtocolSession::ReaderLoop() {

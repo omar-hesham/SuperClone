@@ -79,6 +79,12 @@ void ConnectionManager::Stop() {
         active = std::move(m_Active);
     }
     if (active) active->Close("server shutting down");
+
+    // Drain detached handshake threads (their deadline is 5s) so none of them
+    // touches this object after Stop() returns.
+    for (int i = 0; i < 140 && m_PendingHandshakes.load() > 0; ++i) {
+        Sleep(50);
+    }
 }
 
 void ConnectionManager::AcceptLoop(SOCKET listenSocket, TransportKind kind) {
@@ -96,17 +102,27 @@ void ConnectionManager::AcceptLoop(SOCKET listenSocket, TransportKind kind) {
 }
 
 void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
+    // Keep Stop() honest: it must not return while a detached handshake thread
+    // can still touch this object.
+    ++m_PendingHandshakes;
+    struct PendingGuard {
+        std::atomic<int>& counter;
+        ~PendingGuard() { --counter; }
+    } pendingGuard{ m_PendingHandshakes };
+
     auto session = std::make_shared<ProtocolSession>(socket, kind);
     const char* kindName = (kind == TransportKind::Usb) ? "USB" : "Wi-Fi";
 
     if (!session->RunServerHandshake(m_Config.width, m_Config.height, m_Config.fps)) {
-        if (m_OnState) m_OnState(std::string("Rejected ") + kindName + " connection (handshake failed)");
+        if (m_Running && m_OnState) m_OnState(std::string("Rejected ") + kindName + " connection (handshake failed)");
         return; // session destructor closes the socket
     }
+    if (!m_Running.load()) return; // server began shutting down mid-handshake
 
     std::shared_ptr<ProtocolSession> replaced;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
+        if (!m_Running.load()) return;
         if (m_Active && m_Active->IsAlive()) {
             const bool newIsUsb = (kind == TransportKind::Usb);
             const bool activeIsUsb = (m_Active->Kind() == TransportKind::Usb);
@@ -124,6 +140,10 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
 
     if (replaced) replaced->Close("replaced by new session");
 
+    if (!m_Running.load()) {
+        session->Close("server stopping");
+        return;
+    }
     session->Start(
         [this](const InputEvent& ev) { if (m_OnInput) m_OnInput(ev); },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });

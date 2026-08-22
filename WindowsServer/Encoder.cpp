@@ -5,12 +5,12 @@
 #pragma comment(lib, "mfuuid.lib")
 
 Encoder::Encoder() : m_pEncoder(nullptr), m_pDeviceManager(nullptr), m_ResetToken(0), m_Width(0), m_Height(0), m_Fps(60), m_FrameCount(0) {
-    MFStartup(MF_VERSION);
+    m_MFStarted = SUCCEEDED(MFStartup(MF_VERSION));
 }
 
 Encoder::~Encoder() {
     Cleanup();
-    MFShutdown();
+    if (m_MFStarted) MFShutdown();
 }
 
 bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps) {

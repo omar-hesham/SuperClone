@@ -23,4 +23,5 @@ private:
     UINT m_Height;
     UINT m_Fps;
     UINT64 m_FrameCount;
+    bool m_MFStarted = false;
 };
