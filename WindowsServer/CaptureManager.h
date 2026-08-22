@@ -4,6 +4,7 @@
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <iostream>
+#include <string>
 #include "CursorCompositor.h"
 
 class CaptureManager {
@@ -15,8 +16,26 @@ public:
     // output). Extend mode points this at the virtual display.
     bool Initialize(UINT outputIndex = 0);
 
+    // Hot-plug recovery: re-acquire a monitor by its \\.\DISPLAYn device name
+    // (indices renumber when the topology changes, names are stable).
+    bool InitializeByName(const std::wstring& deviceName);
+
+    // Device name of the currently targeted monitor ("\\.\DISPLAY3"), or empty.
+    std::wstring DeviceName() const { return m_DeviceName; }
+
+    // True when duplication is down AND the monitor no longer exists on any
+    // adapter - i.e. it was unplugged / torn down while we were capturing it.
+    // A mere mode change (duplication recreated) does NOT count as lost.
+    bool OutputLost() const;
+
     // Prints every duplicable output with its virtual-desktop rectangle.
     static void ListOutputs();
+
+    // Returns the global --display index (same numbering as ListOutputs) of
+    // the first output that lives on a VIRTUAL / indirect-display adapter
+    // (Amyuni usbmmIdd, spacedesk, SuperDisplay, IddCx-class, ...), or -1 when
+    // only physical monitors are attached. Optionally reports the adapter name.
+    static int FindVirtualDisplayIndex(std::wstring* adapterNameOut = nullptr);
 
     // Returns the manager-owned BGRA copy of the newest desktop frame, or
     // nullptr when no new frame arrived within the wait window. The texture
@@ -50,6 +69,10 @@ private:
     // Recreates only the duplication + copy texture; the D3D device (which the
     // encoder shares) is left untouched.
     bool CreateDuplication();
+    // Shared body of Initialize / InitializeByName: opens the output whose
+    // DXGI DeviceName matches, binds a duplicating D3D device, starts capture.
+    bool OpenTarget(const WCHAR* targetName);
+    static bool OutputExists(const WCHAR* targetName);
 
     ID3D11Device* m_Device;
     ID3D11DeviceContext* m_DeviceContext;
@@ -64,6 +87,7 @@ private:
     UINT m_Width = 0;
     UINT m_Height = 0;
     UINT m_OutputIndex = 0;
+    std::wstring m_DeviceName;   // \\.\DISPLAYn of the captured output
     LONG m_OriginX = 0;
     LONG m_OriginY = 0;
     bool m_HasFrame = false;

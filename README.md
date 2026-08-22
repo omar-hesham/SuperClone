@@ -11,7 +11,8 @@ Wi-Fi fallback.
 |---|---|
 | `WindowsServer/` | C++ PC server: DXGI capture → H.264 (Media Foundation, WIP) → typed TCP protocol. Manages adb: device watch, reverse-tunnel install/repair, unauthorized/unplug handling. |
 | `AndroidClient/` | Kotlin client: connection manager (USB → Wi-Fi priority, expo backoff), MediaCodec decoder, touch forwarding. |
-| `WindowsDriver/` | IddCx UMDF2 virtual-monitor driver scaffold (2200x1440@120Hz), not yet built/integrated. |
+| `WindowsDriver/` | IddCx UMDF2 virtual-monitor driver scaffold (2456x1600@120Hz), not yet built/integrated (needs WDK). |
+| `tools/VirtualDisplay.ps1` | Add / Remove / Status / Diagnose for the Amyuni virtual display devnode (Extend mode). |
 
 ## Protocol (v1)
 
@@ -39,6 +40,70 @@ Ports: USB listener `127.0.0.1:8080` (dynamic fallback; the tablet always dials 
    encoder is still a stub). Watch for `[adb] USB-READY`.
 4. Launch **SuperClone Client** on the tablet — it auto-connects over USB.
    Tap the status card to set a Wi-Fi fallback IP (PC's LAN address, port 8081).
+
+### Extend mode (tablet as a real third display)
+
+Mirror mode duplicates an existing monitor. Extend mode makes Windows treat the
+tablet as an additional display so Fresco can be dragged onto it.
+
+**One-time setup** (elevated PowerShell, in `tools/`):
+
+```powershell
+.\VirtualDisplay.ps1 -Action Add      # creates the Amyuni usbmmIdd devnode,
+                                      # writes mode lists, verifies attach
+.\VirtualDisplay.ps1 -Action Diagnose # full state dump when something is off
+```
+
+If `-Action Add` reports that no monitor attached (expected without the vendor
+tool — see below), obtain `deviceinstaller64.exe` (Amyuni USB Mobile Monitor
+package / ships with SuperDisplay) and run from an elevated prompt:
+
+```powershell
+deviceinstaller64.exe enableidd 1     # commands the driver to attach its monitor
+.\VirtualDisplay.ps1 -Action Status   # must now list a third display
+```
+
+Then set the new display to **Extend these displays** once in Windows Display settings.
+
+**Every session:** start the server with
+
+```powershell
+SuperCloneServer.exe --display auto-virtual
+```
+
+`--display auto-virtual` picks the monitor sitting on a *virtual / indirect*
+adapter automatically — identified by its DXGI adapter description matching
+`virtual`, `indirect`, `idd`, `spacedesk`, `superdisplay`, `amyuni`,
+`parsec-vdd` or `mirroring` (case-insensitive), never a physical GPU. If no
+such adapter exists it waits up to 30 s (so you can run `-Action Add`
+afterwards) and then falls back to the primary with a clear message.
+Hot-plug is handled: if the captured display vanishes mid-session the server
+tears capture down gracefully and re-acquires it by device name (or re-scans
+for the virtual adapter) when it returns, refreshing stream size, injection
+origin and forcing an IDR on resume.
+
+**Why the vendor tool is still needed (investigated):** the Amyuni UMDF driver
+loads cleanly on its own (devnode OK, WUDF host running, IddCx extension chain
+`usbmmIdd → IddCx0102 → IddCx.dll` intact, `IndirectKmd` filter up, adapter
+visible in Win32_VideoController) but it attaches its monitor only when a
+user-mode client sends an enable command to the control device it exposes
+(`\Device\UsbmmIddDriver`). Its INF never writes the mode list either (the
+AddReg lives in the WDF section where SetupAPI ignores it — this script writes
+it manually). No registry value substitutes for the command: until the control
+device exists there is nothing to command. `VirtualDisplay.ps1 -Action Status`
+probes exactly this and tells you which side of the line you are on.
+
+**Resolution constraint:** the Amyuni adapter tops out at the modes in its
+INF list (practically ≤2560x1440); the MatePad's native 2456x1600 is NOT
+among them, so Extend shows a slightly scaled picture. Reaching true
+2456x1600 needs our own IddCx driver (`WindowsDriver/`), which requires the
+WDK + test-signing (Secure Boot is already off).
+
+**Pen math note:** injection adds the captured monitor's virtual-desktop
+origin (`CaptureManager::OriginX/Y`) to normalized pixel coordinates. This is
+correct for negative origins too — a display placed left of/above the primary
+has negative x/y and `InjectSyntheticPointerInput` accepts virtual-desktop
+coordinates, so strokes land on the extended screen regardless of placement.
 
 adb is auto-discovered: `SUPERCLONE_ADB` env var → `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` → `PATH`.
 

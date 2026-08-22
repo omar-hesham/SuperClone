@@ -26,13 +26,21 @@ static BOOL WINAPI ConsoleHandler(DWORD signal) {
 int main(int argc, char* argv[]) {
     bool testPattern = false;
     bool listDisplays = false;
+    bool displayAutoVirtual = false;    // --display auto-virtual
     uint16_t wifiPort = 8081;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
         else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
-        else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) displayIndex = UINT(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (std::strcmp(v, "auto-virtual") == 0 || std::strcmp(v, "auto") == 0) {
+                displayAutoVirtual = true;
+            } else {
+                displayIndex = UINT(std::atoi(v));
+            }
+        }
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--encoder") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
@@ -40,12 +48,15 @@ int main(int argc, char* argv[]) {
             else if (std::strcmp(v, "nvenc") == 0 || std::strcmp(v, "nvidia") == 0) encoderPref = Encoder::Pref::Nvenc;
         }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::cout << "SuperCloneServer [--display N] [--list-displays] [--test-pattern]\n"
-                         "                 [--encoder auto|qsv|nvenc] [--wifi-port P]\n"
-                      << "  --display N       which monitor to stream (0 = primary; use --list-displays)\n"
-                      << "                    point this at the virtual display for Extend mode\n"
-                      << "  --encoder qsv     force Intel Quick Sync (use if the Quadro misbehaves)\n"
-                      << "  --encoder nvenc   force the NVIDIA encoder\n";
+            std::cout << "SuperCloneServer [--display N|auto-virtual] [--list-displays] [--test-pattern]\n"
+                          "                 [--encoder auto|qsv|nvenc] [--wifi-port P]\n"
+                       << "  --display N       which monitor to stream (0 = primary; use --list-displays)\n"
+                       << "  --display auto-virtual\n"
+                       << "                    pick the monitor on a virtual/indirect adapter\n"
+                       << "                    (Amyuni usbmmIdd, spacedesk, SuperDisplay, ...) for Extend\n"
+                       << "                    mode; falls back to the primary when none exists\n"
+                       << "  --encoder qsv     force Intel Quick Sync (use if the Quadro misbehaves)\n"
+                       << "  --encoder nvenc   force the NVIDIA encoder\n";
             return 0;
         }
     }
@@ -72,11 +83,49 @@ int main(int argc, char* argv[]) {
     Encoder encoder;
     bool capturePipeline = false;
     if (!testPattern) {
-        if (captureMgr.Initialize(displayIndex) &&
+        // --display auto-virtual resolves the index at start AND on every
+        // recovery pass; with no virtual display present yet we give the
+        // adapter a grace window to come up (e.g. VirtualDisplay.ps1 just ran).
+        const auto autoVirtualDeadline = std::chrono::steady_clock::now() +
+            (displayAutoVirtual ? std::chrono::seconds(30) : std::chrono::seconds(0));
+        int lastReported = -2;   // avoid re-spamming the same status line
+        while (g_Running) {
+            if (displayAutoVirtual) {
+                std::wstring adapterName;
+                const int virtualIndex = CaptureManager::FindVirtualDisplayIndex(&adapterName);
+                if (virtualIndex >= 0) {
+                    displayIndex = UINT(virtualIndex);
+                    if (lastReported != virtualIndex) {
+                        char a[128]{};
+                        WideCharToMultiByte(CP_UTF8, 0, adapterName.c_str(), -1, a, sizeof(a) - 1, nullptr, nullptr);
+                        std::cout << "[extend] virtual display found at --display " << virtualIndex
+                                  << " (adapter: " << a << ")" << std::endl;
+                        lastReported = virtualIndex;
+                    }
+                } else {
+                    displayIndex = 0;
+                    if (lastReported != -1) {
+                        std::cout << "[extend] no virtual display present - waiting up to 30s"
+                                     " (run tools\\VirtualDisplay.ps1 -Action Add),"
+                                     " otherwise falling back to the primary" << std::endl;
+                        lastReported = -1;
+                    }
+                    if (std::chrono::steady_clock::now() >= autoVirtualDeadline) break;
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    continue;
+                }
+            }
+            if (captureMgr.Initialize(displayIndex)) break;
+            if (std::chrono::steady_clock::now() >= autoVirtualDeadline) break;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+
+        if (captureMgr.GetDevice() &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
                                60, 15'000'000 /*15 Mbit/s CBR*/, encoderPref)) {
             capturePipeline = true;
         } else {
+            captureMgr.Cleanup();
             std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
             testPattern = true;
         }
@@ -90,10 +139,17 @@ int main(int argc, char* argv[]) {
         config.height = uint16_t(captureMgr.Height());
     }
 
-    const UINT injectWidth = capturePipeline ? captureMgr.Width() : UINT(GetSystemMetrics(SM_CXSCREEN));
-    const UINT injectHeight = capturePipeline ? captureMgr.Height() : UINT(GetSystemMetrics(SM_CYSCREEN));
-    const LONG injectOriginX = capturePipeline ? captureMgr.OriginX() : 0;
-    const LONG injectOriginY = capturePipeline ? captureMgr.OriginY() : 0;
+    // Injection geometry of the CAPTURED monitor. Atomics because Extend mode
+    // refreshes them when a vanished display returns at a different position
+    // or size. Note OriginX/Y can legitimately be NEGATIVE (a monitor placed
+    // left of / above the primary) - the injector adds them to 0..W-1 pixel
+    // coords and InjectSyntheticPointerInput accepts virtual-desktop coords.
+    std::atomic<UINT> injectWidth{ capturePipeline ? captureMgr.Width()
+                                                   : UINT(GetSystemMetrics(SM_CXSCREEN)) };
+    std::atomic<UINT> injectHeight{ capturePipeline ? captureMgr.Height()
+                                                    : UINT(GetSystemMetrics(SM_CYSCREEN)) };
+    std::atomic<LONG> injectOriginX{ capturePipeline ? captureMgr.OriginX() : 0 };
+    std::atomic<LONG> injectOriginY{ capturePipeline ? captureMgr.OriginY() : 0 };
 
     InputInjector injector;
     const bool penReady = injector.Initialize();
@@ -101,8 +157,11 @@ int main(int argc, char* argv[]) {
     std::atomic<uint64_t> inputCount{ 0 };
     if (!connectionMgr.Start(
             config,
-            [&injector, &inputCount, injectWidth, injectHeight, injectOriginX, injectOriginY, penReady](const InputEvent& ev) {
-                if (penReady) injector.Inject(ev, injectWidth, injectHeight, injectOriginX, injectOriginY);
+            [&injector, &inputCount, &injectWidth, &injectHeight, &injectOriginX, &injectOriginY, penReady](const InputEvent& ev) {
+                if (penReady) injector.Inject(ev, injectWidth.load(std::memory_order_relaxed),
+                                              injectHeight.load(std::memory_order_relaxed),
+                                              injectOriginX.load(std::memory_order_relaxed),
+                                              injectOriginY.load(std::memory_order_relaxed));
                 uint64_t n = ++inputCount;
                 if (ev.action == 0 || n % 300 == 0) {
                     std::cout << "[input] action=" << int(ev.action)
@@ -147,8 +206,64 @@ int main(int argc, char* argv[]) {
     uint64_t statFrames = 0, statBytes = 0;
     uint64_t statEncodeUs = 0, statSendUs = 0;   // per-stage cost, printed with the fps line
     auto statWindowStart = std::chrono::steady_clock::now();
+    auto captureRetryAt = std::chrono::steady_clock::now();  // hot-plug re-acquire pacing
 
     while (g_Running) {
+        // ---- Extend-mode hot-plug watchdog (runs even with no client) ----
+        // If the captured monitor vanishes (virtual adapter torn down, tablet
+        // unplug, topology change) we tear the pipeline down gracefully and
+        // poll for it to come back instead of dying.
+        if (!testPattern && capturePipeline && captureMgr.OutputLost()) {
+            char devName[64]{};
+            WideCharToMultiByte(CP_UTF8, 0, captureMgr.DeviceName().c_str(), -1,
+                                devName, sizeof(devName) - 1, nullptr, nullptr);
+            std::cout << "[extend] captured display " << devName
+                      << " disappeared - waiting for it to return" << std::endl;
+            encoder.Cleanup();
+            captureMgr.Cleanup();   // keeps DeviceName() for the re-acquire pass
+            capturePipeline = false;
+            pendingDirty = false;
+            captureRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        }
+        if (!testPattern && !capturePipeline) {
+            auto nowHp = std::chrono::steady_clock::now();
+            if (nowHp >= captureRetryAt) {
+                captureRetryAt = nowHp + std::chrono::seconds(2);
+                // 1) Preferred: the monitor we were capturing, by stable
+                //    device name (indices renumber on topology changes).
+                const std::wstring want = captureMgr.DeviceName();
+                bool back = !want.empty() && captureMgr.InitializeByName(want);
+                // 2) Fallback (auto-virtual only): maybe the adapter re-created
+                //    its monitor under a new \\.\DISPLAYn name - re-scan.
+                if (!back && displayAutoVirtual) {
+                    const int vi = CaptureManager::FindVirtualDisplayIndex(nullptr);
+                    back = vi >= 0 && captureMgr.Initialize(UINT(vi));
+                }
+                if (back) {
+                    char devName[64]{};
+                    WideCharToMultiByte(CP_UTF8, 0, captureMgr.DeviceName().c_str(), -1,
+                                        devName, sizeof(devName) - 1, nullptr, nullptr);
+                    if (encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
+                                           60, 15'000'000, encoderPref)) {
+                        capturePipeline = true;
+                        injectWidth = captureMgr.Width();
+                        injectHeight = captureMgr.Height();
+                        injectOriginX = captureMgr.OriginX();
+                        injectOriginY = captureMgr.OriginY();
+                        connectionMgr.UpdateStreamSize(uint16_t(captureMgr.Width()),
+                                                       uint16_t(captureMgr.Height()));
+                        connectionMgr.RequestKeyframe();
+                        std::cout << "[extend] display " << devName << " is back ("
+                                  << captureMgr.Width() << "x" << captureMgr.Height()
+                                  << " at " << captureMgr.OriginX() << "," << captureMgr.OriginY()
+                                  << ") - streaming resumed" << std::endl;
+                    } else {
+                        captureMgr.Cleanup();   // encoder refused; retry next tick
+                    }
+                }
+            }
+        }
+
         if (!connectionMgr.HasActiveSession()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             nextFrame = std::chrono::steady_clock::now();

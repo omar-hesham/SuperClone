@@ -2,6 +2,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cwctype>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 
@@ -20,6 +21,89 @@ CaptureManager::~CaptureManager() {
     Cleanup();
 }
 
+namespace {
+
+// Adapter-description substrings that identify indirect / virtual display
+// adapters. Matched case-insensitively against DXGI_ADAPTER_DESC1::Description.
+const wchar_t* const kVirtualAdapterMarkers[] = {
+    L"virtual",       // "USB Mobile Monitor Virtual Display", "SuperDisplay Virtual Adapter",
+                      // "Parsec Virtual Display Adapter", ...
+    L"indirect",      // generic IddCx-class adapters
+    L"idd",           // usbmmIdd and friends
+    L"spacedesk",
+    L"superdisplay",
+    L"amyuni",
+    L"parsec-vdd",
+    L"mirroring",     // legacy Miracast/remote mirrors
+};
+
+bool AdapterIsVirtual(const wchar_t* description) {
+    if (!description) return false;
+    std::wstring desc = description;
+    std::transform(desc.begin(), desc.end(), desc.begin(), ::towlower);
+    for (const wchar_t* marker : kVirtualAdapterMarkers) {
+        if (desc.find(marker) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+int CaptureManager::FindVirtualDisplayIndex(std::wstring* adapterNameOut) {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return -1;
+
+    int result = -1;
+    std::vector<std::wstring> seenNames;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        DXGI_ADAPTER_DESC1 ad{};
+        adapter->GetDesc1(&ad);
+        const bool virtualAdapter = !(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                                    AdapterIsVirtual(ad.Description);
+        IDXGIOutput* output = nullptr;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+            DXGI_OUTPUT_DESC desc{};
+            output->GetDesc(&desc);
+            output->Release();
+            if (!desc.AttachedToDesktop) continue;
+            if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
+            seenNames.emplace_back(desc.DeviceName);
+            if (virtualAdapter && result < 0) {
+                result = int(seenNames.size()) - 1;
+                if (adapterNameOut) *adapterNameOut = ad.Description;
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return result;
+}
+
+bool CaptureManager::OutputExists(const WCHAR* targetName) {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return false;
+    bool found = false;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT a = 0; !found && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        IDXGIOutput* out = nullptr;
+        for (UINT o = 0; !found && adapter->EnumOutputs(o, &out) != DXGI_ERROR_NOT_FOUND; ++o) {
+            DXGI_OUTPUT_DESC d{};
+            out->GetDesc(&d);
+            out->Release();
+            if (d.AttachedToDesktop && wcscmp(d.DeviceName, targetName) == 0) found = true;
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found;
+}
+
+bool CaptureManager::OutputLost() const {
+    if (m_DeskDupl || m_DeviceName.empty()) return false;
+    return !OutputExists(m_DeviceName.c_str());
+}
+
 void CaptureManager::ListOutputs() {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return;
@@ -30,11 +114,16 @@ void CaptureManager::ListOutputs() {
     std::vector<std::wstring> seenNames;
     IDXGIAdapter1* adapter = nullptr;
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        DXGI_ADAPTER_DESC1 ad{};
+        const bool virtualAdapter = SUCCEEDED(adapter->GetDesc1(&ad)) &&
+                                    !(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                                    AdapterIsVirtual(ad.Description);
         IDXGIOutput* output = nullptr;
         for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
             DXGI_OUTPUT_DESC desc{};
             output->GetDesc(&desc);
             output->Release();
+            if (!desc.AttachedToDesktop) continue;   // keep indices consistent with Initialize()
             if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
             seenNames.emplace_back(desc.DeviceName);
 
@@ -44,7 +133,7 @@ void CaptureManager::ListOutputs() {
             std::cout << "  [display " << (seenNames.size() - 1) << "] " << name << "  "
                       << (r.right - r.left) << "x" << (r.bottom - r.top)
                       << " at (" << r.left << "," << r.top << ")"
-                      << (desc.AttachedToDesktop ? "" : " (detached)") << std::endl;
+                      << (virtualAdapter ? "  <== virtual display" : "") << std::endl;
         }
         adapter->Release();
     }
@@ -77,6 +166,7 @@ bool CaptureManager::Initialize(UINT outputIndex) {
                 DXGI_OUTPUT_DESC d{};
                 out->GetDesc(&d);
                 out->Release();
+                if (!d.AttachedToDesktop) continue;
                 if (std::find(seenNames.begin(), seenNames.end(), d.DeviceName) != seenNames.end()) continue;
                 seenNames.emplace_back(d.DeviceName);
                 if (seenNames.size() - 1 == outputIndex) { wcscpy_s(targetName, d.DeviceName); break; }
@@ -84,9 +174,29 @@ bool CaptureManager::Initialize(UINT outputIndex) {
             a1->Release();
         }
     }
+    factory->Release();
     if (!targetName[0]) {
-        factory->Release();
         std::cerr << "Display index " << outputIndex << " not found (use --list-displays)" << std::endl;
+        return false;
+    }
+    return OpenTarget(targetName);
+}
+
+bool CaptureManager::InitializeByName(const std::wstring& deviceName) {
+    if (deviceName.empty()) return false;
+    if (!OpenTarget(deviceName.c_str())) return false;
+    m_OutputIndex = 0;   // index is meaningless after topology changes; name is authoritative
+    return true;
+}
+
+// Shared body: targetName is the DXGI DeviceName ("\\.\DISPLAYn") of the
+// monitor to capture.
+bool CaptureManager::OpenTarget(const WCHAR* targetName) {
+    HRESULT hr;
+    IDXGIFactory1* factory = nullptr;
+    hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
+    if (FAILED(hr)) {
+        std::cerr << "CreateDXGIFactory1 failed" << std::endl;
         return false;
     }
 
@@ -111,7 +221,7 @@ bool CaptureManager::Initialize(UINT outputIndex) {
     }
     if (!targetOutput) {
         factory->Release();
-        std::cerr << "Could not open output for display " << outputIndex << std::endl;
+        std::wcerr << L"Could not open output for display " << targetName << std::endl;
         return false;
     }
 
@@ -171,12 +281,14 @@ bool CaptureManager::Initialize(UINT outputIndex) {
     factory->Release();
 
     if (!m_DeskDupl) {
-        std::cerr << "No adapter could duplicate display " << outputIndex << std::endl;
+        std::wcerr << L"No adapter could duplicate display " << targetName << std::endl;
         Cleanup();
         return false;
     }
 
-    std::cout << "[capture] Duplicating display " << m_OutputIndex << " - "
+    char devName[64]{};
+    WideCharToMultiByte(CP_UTF8, 0, m_DeviceName.c_str(), -1, devName, sizeof(devName) - 1, nullptr, nullptr);
+    std::cout << "[capture] Duplicating " << devName << " - "
               << m_Width << "x" << m_Height
               << " at (" << m_OriginX << "," << m_OriginY << ")" << std::endl;
     return true;
@@ -193,17 +305,20 @@ bool CaptureManager::CreateDuplication() {
     IDXGIOutput* dxgiOutput = nullptr;
     hr = m_Adapter->EnumOutputs(m_AdapterOutput, &dxgiOutput);
     if (FAILED(hr) || !dxgiOutput) {
-        std::cerr << "Display index " << m_OutputIndex
-                  << " not available (headless/RDP, or wrong --display index)" << std::endl;
+        std::cerr << "Captured output no longer on its adapter "
+                  << "(monitor detached, or topology changed)" << std::endl;
         return false;
     }
 
     // Remember where this monitor sits on the virtual desktop - pen injection
-    // needs it, and it is non-zero for any non-primary display.
+    // needs it, and it is non-zero for any non-primary display. Also remember
+    // WHICH monitor this is: the device name survives topology changes that
+    // renumber --display indices.
     DXGI_OUTPUT_DESC outDesc{};
     dxgiOutput->GetDesc(&outDesc);
     m_OriginX = outDesc.DesktopCoordinates.left;
     m_OriginY = outDesc.DesktopCoordinates.top;
+    m_DeviceName = outDesc.DeviceName;
     m_Cursor.SetOutputOrigin(m_OriginX, m_OriginY);
 
     IDXGIOutput1* dxgiOutput1 = nullptr;

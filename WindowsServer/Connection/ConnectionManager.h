@@ -36,6 +36,12 @@ public:
     bool HasActiveSession();
     // Encoder must send a config+IDR frame when this returns true (consumed on read).
     bool ConsumeKeyframeRequest();
+    // Forces a config+IDR on the next encoded frame (e.g. display hot-plug).
+    void RequestKeyframe();
+    // Updates the stream dimensions advertised to NEW sessions (hot-plug:
+    // the captured monitor came back with a different resolution). The active
+    // session keeps its originally negotiated size until it reconnects.
+    void UpdateStreamSize(uint16_t width, uint16_t height);
     bool SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags);
 
 private:
@@ -45,6 +51,7 @@ private:
     static SOCKET CreateListener(const char* bindAddr, uint16_t port, uint16_t& actualPort);
 
     Config m_Config;
+    std::mutex m_ConfigMutex;   // guards width/height (updated on display hot-plug)
     InputCallback m_OnInput;
     StateCallback m_OnState;
 

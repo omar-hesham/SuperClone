@@ -113,7 +113,15 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
     auto session = std::make_shared<ProtocolSession>(socket, kind);
     const char* kindName = (kind == TransportKind::Usb) ? "USB" : "Wi-Fi";
 
-    if (!session->RunServerHandshake(m_Config.width, m_Config.height, m_Config.fps)) {
+    uint16_t hsWidth, hsHeight;
+    uint8_t hsFps;
+    {
+        std::lock_guard<std::mutex> lock(m_ConfigMutex);
+        hsWidth = m_Config.width;
+        hsHeight = m_Config.height;
+        hsFps = m_Config.fps;
+    }
+    if (!session->RunServerHandshake(hsWidth, hsHeight, hsFps)) {
         if (m_Running && m_OnState) m_OnState(std::string("Rejected ") + kindName + " connection (handshake failed)");
         return; // session destructor closes the socket
     }
@@ -170,6 +178,19 @@ bool ConnectionManager::HasActiveSession() {
 
 bool ConnectionManager::ConsumeKeyframeRequest() {
     return m_NeedKeyframe.exchange(false);
+}
+
+void ConnectionManager::RequestKeyframe() {
+    m_NeedKeyframe = true;
+}
+
+// Called when the captured display returns with different dimensions: new
+// handshakes advertise the real size, so a reconnecting client letterboxes
+// correctly. The active session keeps its negotiated size until it ends.
+void ConnectionManager::UpdateStreamSize(uint16_t width, uint16_t height) {
+    std::lock_guard<std::mutex> lock(m_ConfigMutex);
+    m_Config.width = width;
+    m_Config.height = height;
 }
 
 bool ConnectionManager::SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags) {
