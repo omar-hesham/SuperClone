@@ -34,8 +34,31 @@ function Assert-Elevated {
 }
 
 function Get-VirtualDisplay {
-    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
-        Where-Object { $_.InstanceId -like "*$HardwareId*" }
+    # The devnode is root-enumerated as ROOT\DISPLAY\NNNN, so the hardware id
+    # is not in the InstanceId - match on the bound driver instead.
+    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'ROOT\DISPLAY\*' -and
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' `
+            -ErrorAction SilentlyContinue).Data -eq 'oem56.inf'
+    }
+}
+
+# The Amyuni INF declares [MyDevice_Install.AddReg] but never references it
+# from [MyDevice_Install.NT], so the mode list is never written and the adapter
+# comes up with no monitor attached. Create it ourselves on the driver's
+# software key (HKR in that section = Control\Class\{GUID}\NNNN).
+function Set-MonitorModes([string]$instanceId, [int]$w, [int]$h) {
+    $suffix = (Get-PnpDeviceProperty -InstanceId $instanceId -KeyName 'DEVPKEY_Device_Driver').Data
+    $monKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$suffix\Parameters\Monitors"
+    if (-not (Test-Path $monKey)) { New-Item -Path $monKey -Force | Out-Null }
+
+    # (default) = the mode the adapter attaches with; numbered = selectable list.
+    Set-ItemProperty -Path $monKey -Name '(default)' -Value "$w,$h" -Type String
+    $modes = @("$w,$h", '1920,1080', '2560,1440', '1600,900', '1366,768')
+    for ($i = 0; $i -lt $modes.Count; $i++) {
+        Set-ItemProperty -Path $monKey -Name "$i" -Value $modes[$i] -Type String
+    }
+    Write-Host "Mode list written to $monKey (default ${w}x${h})" -ForegroundColor Green
 }
 
 # devcon-equivalent: create a root-enumerated devnode, then bind the driver.
@@ -111,7 +134,22 @@ switch ($Action) {
 
     'Add' {
         Assert-Elevated
-        if (Get-VirtualDisplay) { Write-Host "Already installed - nothing to do." -ForegroundColor Yellow; break }
+        # If the devnode already exists (e.g. a previous run created it but the
+        # mode list was missing), repair it in place instead of bailing out.
+        $existing = Get-VirtualDisplay
+        if ($existing) {
+            Write-Host "Adapter already present - repairing mode list." -ForegroundColor Yellow
+            Set-MonitorModes $existing.InstanceId $Width $Height
+            Get-PnpDevice -InstanceId $existing.InstanceId | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Get-PnpDevice -InstanceId $existing.InstanceId | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 4
+            Add-Type -AssemblyName System.Windows.Forms
+            $screens = [System.Windows.Forms.Screen]::AllScreens
+            Write-Host "`nWindows now reports $($screens.Count) display(s):" -ForegroundColor Cyan
+            $screens | Format-Table DeviceName, Primary, Bounds -AutoSize
+            break
+        }
 
         # Resolve the published INF for the Amyuni adapter.
         $inf = (pnputil /enum-drivers | Out-String) -split "(?=Published Name)" |
@@ -133,19 +171,20 @@ switch ($Action) {
 
         $dev = Get-VirtualDisplay
         if (-not $dev) { throw "Device did not appear after install." }
-        Write-Host "Created: $($dev.FriendlyName)" -ForegroundColor Green
+        Write-Host "Created: $($dev.FriendlyName) ($($dev.InstanceId))" -ForegroundColor Green
 
-        # Add the tablet's native resolution to the adapter's mode list.
-        $devKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters\Monitors"
-        try {
-            if (-not (Test-Path $devKey)) { New-Item -Path $devKey -Force | Out-Null }
-            Set-ItemProperty -Path $devKey -Name '9' -Value "$Width,$Height" -Type String
-            Write-Host "Added ${Width}x${Height} to the mode list." -ForegroundColor Green
-            Get-PnpDevice -InstanceId $dev.InstanceId | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
-            Get-PnpDevice -InstanceId $dev.InstanceId | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
-        } catch {
-            Write-Warning "Could not add the custom mode: $_ (the adapter still works at its stock resolutions)"
-        }
+        Set-MonitorModes $dev.InstanceId $Width $Height
+
+        # Restart so the driver reads the mode list and attaches a monitor.
+        Get-PnpDevice -InstanceId $dev.InstanceId | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        Get-PnpDevice -InstanceId $dev.InstanceId | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 4
+
+        Add-Type -AssemblyName System.Windows.Forms
+        $screens = [System.Windows.Forms.Screen]::AllScreens
+        Write-Host "`nWindows now reports $($screens.Count) display(s):" -ForegroundColor Cyan
+        $screens | Format-Table DeviceName, Primary, Bounds -AutoSize
 
         Write-Host "`nDone. Set it to 'Extend these displays' in Windows Display settings," -ForegroundColor Cyan
         Write-Host "then start SuperCloneServer.exe --display <index> to stream it." -ForegroundColor Cyan
