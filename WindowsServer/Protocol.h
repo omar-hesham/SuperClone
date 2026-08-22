@@ -65,9 +65,14 @@ struct FrameHeader {
 constexpr uint8_t ACTION_HOVER = 4;        // in range, not in contact
 constexpr uint8_t ACTION_HOVER_EXIT = 5;   // pen left proximity
 
+// Pen modifier bits packed into the HIGH nibble of the pointerId byte (a real
+// pointer id never exceeds 9), so the 14-byte input payload is unchanged.
+constexpr uint8_t PENBIT_BARREL  = 0x10;   // side button held
+constexpr uint8_t PENBIT_ERASER  = 0x20;   // eraser end / inverted
+
 struct InputEvent {
     uint8_t action;    // MotionEvent.actionMasked (0=down 1=up 2=move 3=cancel) or ACTION_HOVER*
-    uint8_t pointerId;
+    uint8_t pointerId; // low nibble = pointer id, high nibble = PENBIT_*
     float   x;         // normalized 0..1 relative to the client surface
     float   y;
     float   pressure;

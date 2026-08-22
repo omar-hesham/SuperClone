@@ -61,7 +61,11 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
     }
     pen.pointerInfo.pointerFlags = flags;
 
+    // Barrel and eraser must reach Windows Ink as PEN FLAGS, not as a
+    // different button: Fresco switches tool on the eraser flag alone.
     pen.penFlags = PEN_FLAG_NONE;
+    if (ev.pointerId & PENBIT_BARREL) pen.penFlags |= PEN_FLAG_BARREL;
+    if (ev.pointerId & PENBIT_ERASER) pen.penFlags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
     pen.penMask = PEN_MASK_PRESSURE;
     const float pressure = std::min(1.0f, std::max(0.0f, ev.pressure));
     // Windows pen pressure range is 0..1024; contactless events carry 0.

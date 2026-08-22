@@ -222,6 +222,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return Math.pow(normalized.toDouble(), 0.7).toFloat()
     }
 
+    /**
+     * Pen modifier bits for the wire: barrel button and eraser end. They ride
+     * in the high nibble of the pointerId byte, so the payload size is unchanged.
+     */
+    private fun penBits(ev: MotionEvent, idx: Int): Int {
+        var bits = 0
+        if (ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) bits = bits or 0x10
+        if (ev.getToolType(idx) == MotionEvent.TOOL_TYPE_ERASER) bits = bits or 0x20
+        return bits
+    }
+
     /** Index of the first stylus pointer in this event, or -1. */
     private fun stylusIndex(ev: MotionEvent): Int {
         for (i in 0 until ev.pointerCount) {
@@ -232,7 +243,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /** Maps a point in window coordinates to 0..1 over the letterboxed video. */
-    private fun sendPoint(action: Int, pointerId: Int, wx: Float, wy: Float, pressure: Float) {
+    private fun sendPoint(action: Int, pointerId: Int, wx: Float, wy: Float, pressure: Float,
+                          penBits: Int = 0) {
         surfaceView.getLocationInWindow(surfaceLocation)
         window.decorView.getLocationInWindow(windowLocation)
         val originX = (surfaceLocation[0] - windowLocation[0]).toFloat()
@@ -241,7 +253,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val h = surfaceView.height.coerceAtLeast(1).toFloat()
         val nx = ((wx - originX) / w).coerceIn(0f, 1f)
         val ny = ((wy - originY) / h).coerceIn(0f, 1f)
-        connectionManager?.sendInput(action, pointerId, nx, ny, pressure)
+        connectionManager?.sendInput(action, (pointerId and 0x0F) or penBits, nx, ny, pressure)
     }
 
     /** Pen proximity: moves the Windows brush cursor without drawing. */
@@ -252,9 +264,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             lastStylusAtMs = android.os.SystemClock.elapsedRealtime()
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
-                    sendPoint(4 /*HOVER*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
+                    sendPoint(4 /*HOVER*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f, penBits(ev, si))
                 MotionEvent.ACTION_HOVER_EXIT ->
-                    sendPoint(5 /*HOVER_EXIT*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
+                    sendPoint(5 /*HOVER_EXIT*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f, penBits(ev, si))
             }
             return true
         }
@@ -281,17 +293,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
 
             val pointerId = ev.getPointerId(idx)
+            val bits = penBits(ev, idx)
             // Forward every batched historical sample - sending only the final
             // point per MOVE turns a smooth stroke into sparse, laggy segments.
             if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
                 for (i in 0 until ev.historySize) {
                     sendPoint(2, pointerId,
                         ev.getHistoricalX(idx, i), ev.getHistoricalY(idx, i),
-                        mapPressure(ev.getHistoricalPressure(idx, i)))
+                        mapPressure(ev.getHistoricalPressure(idx, i)), bits)
                 }
             }
             sendPoint(ev.actionMasked, pointerId, ev.getX(idx), ev.getY(idx),
-                      mapPressure(ev.getPressure(idx)))
+                      mapPressure(ev.getPressure(idx)), bits)
         }
         return super.onTouchEvent(event)
     }
