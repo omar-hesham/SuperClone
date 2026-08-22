@@ -4,13 +4,19 @@
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <iostream>
+#include "CursorCompositor.h"
 
 class CaptureManager {
 public:
     CaptureManager();
     ~CaptureManager();
 
-    bool Initialize();
+    // outputIndex selects which DXGI output to duplicate (0 = first adapter
+    // output). Extend mode points this at the virtual display.
+    bool Initialize(UINT outputIndex = 0);
+
+    // Prints every duplicable output with its virtual-desktop rectangle.
+    static void ListOutputs();
 
     // Returns the manager-owned BGRA copy of the newest desktop frame, or
     // nullptr when no new frame arrived within the wait window. The texture
@@ -20,13 +26,25 @@ public:
 
     // Last successfully captured frame (duplication only reports changes, so
     // a static desktop needs re-encoding of this). Null until a frame arrived.
-    ID3D11Texture2D* LatestFrame() const { return m_HasFrame ? m_CopyTex : nullptr; }
+    ID3D11Texture2D* LatestFrame() const { return m_HasFrame ? m_ComposedTex : nullptr; }
+
+    // Re-draws the cursor onto the last frame when it moved over an otherwise
+    // static desktop (which produces no duplication frame at all). Returns
+    // true when the picture changed and should be re-encoded.
+    bool RefreshCursorOnly();
 
     void Cleanup();
 
     ID3D11Device* GetDevice() const { return m_Device; }
     UINT Width() const { return m_Width; }
     UINT Height() const { return m_Height; }
+
+    // Top-left of the captured output in VIRTUAL DESKTOP coordinates. Pen
+    // injection must add this: a monitor placed left of / above the primary
+    // has negative origins, and injecting raw 0..W coords would land on the
+    // wrong screen.
+    LONG OriginX() const { return m_OriginX; }
+    LONG OriginY() const { return m_OriginY; }
 
 private:
     // Recreates only the duplication + copy texture; the D3D device (which the
@@ -36,8 +54,15 @@ private:
     ID3D11Device* m_Device;
     ID3D11DeviceContext* m_DeviceContext;
     IDXGIOutputDuplication* m_DeskDupl;
-    ID3D11Texture2D* m_CopyTex = nullptr;
+    ID3D11Texture2D* m_CopyTex = nullptr;      // pristine desktop, no cursor
+    ID3D11Texture2D* m_ComposedTex = nullptr;  // pristine + cursor: what we encode
     UINT m_Width = 0;
     UINT m_Height = 0;
+    UINT m_OutputIndex = 0;
+    LONG m_OriginX = 0;
+    LONG m_OriginY = 0;
     bool m_HasFrame = false;
+
+    // Composites the duplication mouse pointer into m_CopyTex (additive).
+    CursorCompositor m_Cursor;
 };

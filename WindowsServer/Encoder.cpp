@@ -323,8 +323,14 @@ void Encoder::HandleOutputEvent() {
     if (output.pEvents) output.pEvents->Release();
 
     if (!accessUnit.empty()) {
-        // Bound the backlog: stale non-keyframes are useless for a live mirror.
-        if (m_Ready.size() >= 4) m_Ready.pop_front();
+        // NEVER drop an individual AU here: H.264 P-frames are reference
+        // frames, so discarding one corrupts every frame after it until the
+        // next IDR (green smear on the tablet). On a real backlog, discard the
+        // whole chain and recover with a forced keyframe instead.
+        if (m_Ready.size() >= 4) {
+            m_Ready.clear();
+            m_ForceIdrNext = true;
+        }
         m_Ready.emplace_back(std::move(accessUnit), isKeyframe);
     }
 }
@@ -353,6 +359,10 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
     }
     --m_NeedInputCredits;
 
+    if (m_ForceIdrNext) {
+        forceKeyframe = true;
+        m_ForceIdrNext = false;
+    }
     if (forceKeyframe) {
         ICodecAPI* codecApi = nullptr;
         if (SUCCEEDED(m_pEncoder->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {

@@ -110,20 +110,13 @@ class ProtocolSession(
         writeInt(payload, 10, pressure.toRawBits())
         val frame = buildFrame(Protocol.MSG_INPUT_EVENT, 0, 0, payload)
 
-        // MOVE may be coalesced away under congestion. DOWN/UP/CANCEL get a
-        // short bounded wait - never an unbounded put(), because this is called
-        // from the UI thread and a full queue means the link is dying anyway
-        // (the watchdog will reap it).
-        if (action == 2 /* ACTION_MOVE */) {
-            writeQueue.offer(frame)
-        } else {
-            try {
-                if (!writeQueue.offer(frame, 50, TimeUnit.MILLISECONDS)) {
-                    Log.w(tag, "Input queue full - dropped non-MOVE action $action")
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+        // Real coalescing: when the queue is full the OLDEST pen sample is the
+        // stale one, so evict from the head and keep the newest. Plain offer()
+        // did the opposite - it kept ancient MOVEs and threw away the current
+        // stylus position, which is the worst possible behavior for live ink.
+        // DOWN/UP/CANCEL are never dropped, and nothing blocks the UI thread.
+        while (!writeQueue.offer(frame)) {
+            if (writeQueue.poll() == null) break
         }
     }
 

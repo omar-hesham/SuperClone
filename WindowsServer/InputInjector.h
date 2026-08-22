@@ -11,7 +11,10 @@ class InputInjector {
 public:
     bool Initialize();
     // ev coordinates are normalized 0..1 relative to the streamed video area.
-    void Inject(const InputEvent& ev, UINT screenWidth, UINT screenHeight);
+    // originX/originY are the captured monitor's top-left on the VIRTUAL
+    // desktop - required so an extended display gets the stroke, not the primary.
+    void Inject(const InputEvent& ev, UINT screenWidth, UINT screenHeight,
+                LONG originX = 0, LONG originY = 0);
     void Shutdown();
 
 private:

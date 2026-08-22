@@ -83,11 +83,22 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                 }
             }
 
+            // Render only the NEWEST ready frame: submitting a backlog to the
+            // Surface makes SurfaceFlinger queue stale images and adds a frame
+            // of visible lag per backlogged buffer. Older ones are dropped
+            // (render=false) - they are already decoded, so dropping them here
+            // is safe (unlike dropping compressed reference frames).
             val info = MediaCodec.BufferInfo()
-            var outIndex = codec.dequeueOutputBuffer(info, 10_000)
-            while (outIndex >= 0) {
-                codec.releaseOutputBuffer(outIndex, true)
-                outIndex = codec.dequeueOutputBuffer(info, 0)
+            var pending = codec.dequeueOutputBuffer(info, 8_000)
+            while (pending >= 0) {
+                val next = codec.dequeueOutputBuffer(info, 0)
+                if (next >= 0) {
+                    codec.releaseOutputBuffer(pending, false) // stale, discard
+                    pending = next
+                } else {
+                    codec.releaseOutputBuffer(pending, true)  // newest, show it
+                    break
+                }
             }
         } catch (e: Exception) {
             Log.e(tag, "Error decoding frame: ${e.message}")

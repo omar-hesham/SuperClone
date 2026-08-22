@@ -14,7 +14,8 @@ bool InputInjector::Initialize() {
     return true;
 }
 
-void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHeight) {
+void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHeight,
+                           LONG originX, LONG originY) {
     if (!m_Device) return;
 
     const float nx = std::min(1.0f, std::max(0.0f, ev.x));
@@ -24,8 +25,8 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
     info.type = PT_PEN;
     POINTER_PEN_INFO& pen = info.penInfo;
     pen.pointerInfo.pointerType = PT_PEN;
-    pen.pointerInfo.ptPixelLocation.x = LONG(nx * (screenWidth - 1));
-    pen.pointerInfo.ptPixelLocation.y = LONG(ny * (screenHeight - 1));
+    pen.pointerInfo.ptPixelLocation.x = originX + LONG(nx * (screenWidth - 1));
+    pen.pointerInfo.ptPixelLocation.y = originY + LONG(ny * (screenHeight - 1));
 
     POINTER_FLAGS flags;
     switch (ev.action) {
@@ -57,12 +58,10 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
     pen.pressure = (ev.action == 1 || ev.action == 3) ? 0 : UINT32(pressure * 1024.0f);
 
     const BOOL ok = InjectSyntheticPointerInput(m_Device, &info, 1);
-    if (ev.action != 2) {
-        std::cout << "[pen] action=" << int(ev.action)
-                  << " -> px(" << pen.pointerInfo.ptPixelLocation.x
+    if (ev.action == 0) { // pen-down only: enough to verify placement, no spam
+        std::cout << "[pen] down at (" << pen.pointerInfo.ptPixelLocation.x
                   << "," << pen.pointerInfo.ptPixelLocation.y
-                  << ") pressure=" << pen.pressure
-                  << (ok ? " ok" : " FAILED") << " err=" << (ok ? 0 : GetLastError()) << std::endl;
+                  << ") pressure=" << pen.pressure << (ok ? "" : " FAILED") << std::endl;
     }
     if (!ok) {
         static bool warned = false;

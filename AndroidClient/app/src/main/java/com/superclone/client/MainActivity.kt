@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -65,8 +67,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         setContentView(root)
         enterImmersiveMode()
+        requestHighestRefreshRate()
         surfaceView.holder.addCallback(this)
         updateStatus("Waiting for surface...", visible = true)
+    }
+
+    /**
+     * The MatePad panel is 120Hz but HarmonyOS may park the window at 60Hz,
+     * which alone adds ~8ms of average display phase to every frame.
+     */
+    @Suppress("DEPRECATION")
+    private fun requestHighestRefreshRate() {
+        try {
+            val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+            val modes = display?.supportedModes ?: return
+            val current = display.mode
+            val best = modes
+                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+                .maxByOrNull { it.refreshRate } ?: return
+            window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+            Log.d("SuperClone", "Requested display mode ${best.physicalWidth}x${best.physicalHeight}@${best.refreshRate}")
+        } catch (e: Exception) {
+            Log.w("SuperClone", "Could not request refresh rate: ${e.message}")
+        }
     }
 
     @Suppress("DEPRECATION")

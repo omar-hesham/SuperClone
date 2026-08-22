@@ -8,8 +8,33 @@ CaptureManager::~CaptureManager() {
     Cleanup();
 }
 
-bool CaptureManager::Initialize() {
+void CaptureManager::ListOutputs() {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return;
+
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        IDXGIOutput* output = nullptr;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+            DXGI_OUTPUT_DESC desc{};
+            output->GetDesc(&desc);
+            const RECT& r = desc.DesktopCoordinates;
+            char name[64]{};
+            WideCharToMultiByte(CP_UTF8, 0, desc.DeviceName, -1, name, sizeof(name) - 1, nullptr, nullptr);
+            std::cout << "  [display " << o << "] " << name << "  "
+                      << (r.right - r.left) << "x" << (r.bottom - r.top)
+                      << " at (" << r.left << "," << r.top << ")"
+                      << (desc.AttachedToDesktop ? "" : " (detached)") << std::endl;
+            output->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+}
+
+bool CaptureManager::Initialize(UINT outputIndex) {
     HRESULT hr;
+    m_OutputIndex = outputIndex;
 
     // 1. Create D3D11 Device
     D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_0 };
@@ -21,6 +46,7 @@ bool CaptureManager::Initialize() {
         std::cerr << "Failed to create D3D11 device" << std::endl;
         return false;
     }
+    m_Cursor.Init(m_Device, m_DeviceContext);
 
     // Media Foundation and the video processor touch the device from their own
     // threads; multithread protection is required for a shared device.
@@ -35,7 +61,9 @@ bool CaptureManager::Initialize() {
         return false;
     }
 
-    std::cout << "[capture] Desktop duplication at " << m_Width << "x" << m_Height << std::endl;
+    std::cout << "[capture] Duplicating display " << m_OutputIndex << " - "
+              << m_Width << "x" << m_Height
+              << " at (" << m_OriginX << "," << m_OriginY << ")" << std::endl;
     return true;
 }
 
@@ -60,12 +88,21 @@ bool CaptureManager::CreateDuplication() {
     }
 
     IDXGIOutput* dxgiOutput = nullptr;
-    hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+    hr = dxgiAdapter->EnumOutputs(m_OutputIndex, &dxgiOutput);
     dxgiAdapter->Release();
     if (FAILED(hr) || !dxgiOutput) {
-        std::cerr << "No active display output (headless/RDP session?)" << std::endl;
+        std::cerr << "Display index " << m_OutputIndex
+                  << " not available (headless/RDP, or wrong --display index)" << std::endl;
         return false;
     }
+
+    // Remember where this monitor sits on the virtual desktop - pen injection
+    // needs it, and it is non-zero for any non-primary display.
+    DXGI_OUTPUT_DESC outDesc{};
+    dxgiOutput->GetDesc(&outDesc);
+    m_OriginX = outDesc.DesktopCoordinates.left;
+    m_OriginY = outDesc.DesktopCoordinates.top;
+    m_Cursor.SetOutputOrigin(m_OriginX, m_OriginY);
 
     IDXGIOutput1* dxgiOutput1 = nullptr;
     hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&dxgiOutput1);
@@ -104,6 +141,13 @@ bool CaptureManager::CreateDuplication() {
         std::cerr << "Failed to create capture copy texture" << std::endl;
         return false;
     }
+    // Second target: the cursor is drawn here so the pristine copy stays clean
+    // and a cursor-only move can be repainted without leaving a trail.
+    hr = m_Device->CreateTexture2D(&copyDesc, nullptr, &m_ComposedTex);
+    if (FAILED(hr)) {
+        std::cerr << "Failed to create compose texture" << std::endl;
+        return false;
+    }
 
     return true;
 }
@@ -139,14 +183,28 @@ ID3D11Texture2D* CaptureManager::AcquireLatestFrame(UINT timeoutMs) {
         acquired->Release();
         m_DeskDupl->ReleaseFrame();
         m_HasFrame = true;
-        return m_CopyTex;
+        m_Cursor.PollCursorChanged();   // keep the change detector in sync
+        m_DeviceContext->CopyResource(m_ComposedTex, m_CopyTex);
+        m_Cursor.Composite(m_ComposedTex);
+        return m_ComposedTex;
     }
 
     m_DeskDupl->ReleaseFrame();
     return nullptr;
 }
 
+bool CaptureManager::RefreshCursorOnly() {
+    if (!m_HasFrame || !m_Cursor.PollCursorChanged()) return false;
+    // Restore the pristine desktop first, so the old cursor disappears instead
+    // of leaving a trail, then draw the pointer at its new position.
+    m_DeviceContext->CopyResource(m_ComposedTex, m_CopyTex);
+    m_Cursor.Composite(m_ComposedTex);
+    return true;
+}
+
 void CaptureManager::Cleanup() {
+    m_Cursor.Release();
+    if (m_ComposedTex) { m_ComposedTex->Release(); m_ComposedTex = nullptr; }
     if (m_CopyTex) { m_CopyTex->Release(); m_CopyTex = nullptr; }
     if (m_DeskDupl) { m_DeskDupl->Release(); m_DeskDupl = nullptr; }
     if (m_DeviceContext) { m_DeviceContext->Release(); m_DeviceContext = nullptr; }

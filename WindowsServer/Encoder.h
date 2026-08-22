@@ -61,6 +61,7 @@ private:
     LONGLONG m_NextTimestamp = 0;    // 100ns units
     int m_NeedInputCredits = 0;      // pending METransformNeedInput events
     std::deque<std::pair<std::vector<uint8_t>, bool>> m_Ready; // encoded AUs (data, isKeyframe)
+    bool m_ForceIdrNext = false;     // backlog recovery: next input must be an IDR
     std::vector<uint8_t> m_SequenceHeader;
     bool m_MFStarted = false;
     bool m_Streaming = false;

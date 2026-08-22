@@ -25,10 +25,20 @@ static BOOL WINAPI ConsoleHandler(DWORD signal) {
 
 int main(int argc, char* argv[]) {
     bool testPattern = false;
+    bool listDisplays = false;
     uint16_t wifiPort = 8081;
+    UINT displayIndex = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
+        else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
+        else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) displayIndex = UINT(std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--help") == 0) {
+            std::cout << "SuperCloneServer [--display N] [--list-displays] [--test-pattern] [--wifi-port P]\n"
+                      << "  --display N       which monitor to stream (0 = primary; use --list-displays)\n"
+                      << "                    point this at the virtual display for Extend mode\n";
+            return 0;
+        }
     }
 
     std::cout << "SuperClone Server starting..." << (testPattern ? " [test-pattern mode]" : "") << std::endl;
@@ -36,6 +46,10 @@ int main(int argc, char* argv[]) {
     // Physical-pixel coordinates everywhere (capture, metrics, pen injection),
     // regardless of per-monitor display scaling.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    std::cout << "Available displays:" << std::endl;
+    CaptureManager::ListOutputs();
+    if (listDisplays) return 0;
 
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
@@ -49,7 +63,7 @@ int main(int argc, char* argv[]) {
     Encoder encoder;
     bool capturePipeline = false;
     if (!testPattern) {
-        if (captureMgr.Initialize() &&
+        if (captureMgr.Initialize(displayIndex) &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
                                60, 15'000'000 /*15 Mbit/s CBR*/)) {
             capturePipeline = true;
@@ -69,6 +83,8 @@ int main(int argc, char* argv[]) {
 
     const UINT injectWidth = capturePipeline ? captureMgr.Width() : UINT(GetSystemMetrics(SM_CXSCREEN));
     const UINT injectHeight = capturePipeline ? captureMgr.Height() : UINT(GetSystemMetrics(SM_CYSCREEN));
+    const LONG injectOriginX = capturePipeline ? captureMgr.OriginX() : 0;
+    const LONG injectOriginY = capturePipeline ? captureMgr.OriginY() : 0;
 
     InputInjector injector;
     const bool penReady = injector.Initialize();
@@ -76,8 +92,8 @@ int main(int argc, char* argv[]) {
     std::atomic<uint64_t> inputCount{ 0 };
     if (!connectionMgr.Start(
             config,
-            [&injector, &inputCount, injectWidth, injectHeight, penReady](const InputEvent& ev) {
-                if (penReady) injector.Inject(ev, injectWidth, injectHeight);
+            [&injector, &inputCount, injectWidth, injectHeight, injectOriginX, injectOriginY, penReady](const InputEvent& ev) {
+                if (penReady) injector.Inject(ev, injectWidth, injectHeight, injectOriginX, injectOriginY);
                 uint64_t n = ++inputCount;
                 if (ev.action == 0 || n % 300 == 0) {
                     std::cout << "[input] action=" << int(ev.action)
@@ -118,6 +134,7 @@ int main(int argc, char* argv[]) {
     const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
     auto nextFrame = std::chrono::steady_clock::now();
     auto lastEncode = std::chrono::steady_clock::now() - frameInterval;
+    bool pendingDirty = false;  // a captured change still waiting for the fps gate
     uint64_t statFrames = 0, statBytes = 0;
     auto statWindowStart = std::chrono::steady_clock::now();
 
@@ -147,28 +164,41 @@ int main(int argc, char* argv[]) {
             // Short poll: a long wait here plus the encoder drain used to stack
             // into ~160ms per frame (~6fps). The fps cap below does the pacing.
             ID3D11Texture2D* frame = captureMgr.AcquireLatestFrame(8);
-            const bool haveNewFrame = frame != nullptr;
-            if (!frame) frame = captureMgr.LatestFrame();
+            if (frame) {
+                // A change arrived. If the fps gate suppresses it we must NOT
+                // forget it: duplication is change-driven, so the suppressed
+                // frame would otherwise wait for the 500ms keepalive - the
+                // single worst source of perceived lag.
+                pendingDirty = true;
+            } else {
+                // A cursor moving over an otherwise static desktop produces no
+                // duplication frame at all - repaint it ourselves so the mirror
+                // does not look frozen.
+                if (captureMgr.RefreshCursorOnly()) pendingDirty = true;
+                frame = captureMgr.LatestFrame();
+            }
 
             if (frame) {
                 // Cap to the negotiated fps (the monitor may refresh at 75Hz+).
-                // Duplication only reports CHANGES, so on a static desktop we
-                // re-encode the last frame every 500ms - otherwise a fresh
-                // session would stare at a black screen until the mouse moves.
+                // Static desktops still get a keepalive re-encode so a fresh
+                // session is not left staring at a black screen.
                 auto now = std::chrono::steady_clock::now();
                 const bool due = now - lastEncode >= frameInterval - std::chrono::milliseconds(2);
-                const bool keepalive = !haveNewFrame &&
+                const bool keepalive = !pendingDirty &&
                     now - lastEncode >= std::chrono::milliseconds(500);
-                if ((haveNewFrame && due) || keepalive) {
-                    lastEncode = now;
+                if ((pendingDirty && due) || keepalive) {
                     bool force = connectionMgr.ConsumeKeyframeRequest();
                     std::vector<uint8_t> encoded;
                     bool isKeyframe = false;
-                    if (encoder.EncodeFrame(frame, force, encoded, isKeyframe) && !encoded.empty()) {
-                        connectionMgr.SendVideoFrame(encoded.data(), encoded.size(),
-                                                     isKeyframe ? FLAG_VIDEO_CONFIG : 0);
-                        statFrames++;
-                        statBytes += encoded.size();
+                    if (encoder.EncodeFrame(frame, force, encoded, isKeyframe)) {
+                        pendingDirty = false;
+                        lastEncode = now; // only once the frame really entered the encoder
+                        if (!encoded.empty()) {
+                            connectionMgr.SendVideoFrame(encoded.data(), encoded.size(),
+                                                         isKeyframe ? FLAG_VIDEO_CONFIG : 0);
+                            statFrames++;
+                            statBytes += encoded.size();
+                        }
                     }
                 }
             }
