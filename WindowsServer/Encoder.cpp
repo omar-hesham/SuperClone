@@ -26,7 +26,8 @@ static void SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value) {
     api->SetValue(&guid, &v); // best effort - not every encoder exposes every knob
 }
 
-bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps) {
+bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps,
+                         Pref pref) {
     if (!m_MFStarted || !pDevice) {
         std::cerr << "[encoder] MFStartup failed or no device" << std::endl;
         return false;
@@ -75,6 +76,17 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fp
         activates[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, ARRAYSIZE(name), nullptr);
         char nameA[256]{};
         WideCharToMultiByte(CP_UTF8, 0, name, -1, nameA, sizeof(nameA) - 1, nullptr, nullptr);
+
+        // Honour an explicit preference: --encoder qsv keeps the (crash-prone
+        // on this machine) Quadro out of the pipeline entirely.
+        std::string lower(nameA);
+        for (char& c : lower) c = char(tolower((unsigned char)c));
+        const bool isNvidia = lower.find("nvidia") != std::string::npos;
+        const bool isIntel = lower.find("intel") != std::string::npos ||
+                             lower.find("quick sync") != std::string::npos;
+        if ((pref == Pref::QuickSync && !isIntel) || (pref == Pref::Nvenc && !isNvidia)) {
+            continue;
+        }
 
         hr = activates[i]->ActivateObject(IID_PPV_ARGS(&m_pEncoder));
         if (FAILED(hr) || !m_pEncoder) {

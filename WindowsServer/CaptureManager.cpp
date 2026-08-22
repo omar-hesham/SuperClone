@@ -1,6 +1,18 @@
 #include "CaptureManager.h"
+#include <vector>
+#include <string>
+#include <algorithm>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+
+// Hybrid-graphics hint: 0 asks NVIDIA Optimus / AMD PowerXpress to leave this
+// process on the integrated GPU. Desktop Duplication only works on the adapter
+// that composites the desktop; on this Precision 7720 that is the Intel iGPU,
+// and running on the Quadro makes DuplicateOutput return DXGI_ERROR_UNSUPPORTED.
+extern "C" {
+    __declspec(dllexport) DWORD NvOptimusEnablement = 0;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 0;
+}
 
 CaptureManager::CaptureManager() : m_Device(nullptr), m_DeviceContext(nullptr), m_DeskDupl(nullptr) {}
 
@@ -12,20 +24,27 @@ void CaptureManager::ListOutputs() {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return;
 
+    // Index globally and de-duplicate: on hybrid graphics the SAME monitor is
+    // exposed by both adapters, and the index printed here must be the one
+    // --display expects.
+    std::vector<std::wstring> seenNames;
     IDXGIAdapter1* adapter = nullptr;
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
         IDXGIOutput* output = nullptr;
         for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
             DXGI_OUTPUT_DESC desc{};
             output->GetDesc(&desc);
+            output->Release();
+            if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
+            seenNames.emplace_back(desc.DeviceName);
+
             const RECT& r = desc.DesktopCoordinates;
             char name[64]{};
             WideCharToMultiByte(CP_UTF8, 0, desc.DeviceName, -1, name, sizeof(name) - 1, nullptr, nullptr);
-            std::cout << "  [display " << o << "] " << name << "  "
+            std::cout << "  [display " << (seenNames.size() - 1) << "] " << name << "  "
                       << (r.right - r.left) << "x" << (r.bottom - r.top)
                       << " at (" << r.left << "," << r.top << ")"
                       << (desc.AttachedToDesktop ? "" : " (detached)") << std::endl;
-            output->Release();
         }
         adapter->Release();
     }
@@ -36,27 +55,123 @@ bool CaptureManager::Initialize(UINT outputIndex) {
     HRESULT hr;
     m_OutputIndex = outputIndex;
 
-    // 1. Create D3D11 Device
-    D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_0 };
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, featureLevels, 1,
-        D3D11_SDK_VERSION, &m_Device, nullptr, &m_DeviceContext);
-
+    // 1. Find WHICH adapter owns the requested output, and bind the D3D device
+    // to it. Passing nullptr here would take the system default adapter, which
+    // on this Optimus laptop can be the Quadro while the desktop composites on
+    // the Intel iGPU - DuplicateOutput then fails with "wrong GPU".
+    IDXGIFactory1* factory = nullptr;
+    hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
     if (FAILED(hr)) {
-        std::cerr << "Failed to create D3D11 device" << std::endl;
+        std::cerr << "CreateDXGIFactory1 failed" << std::endl;
         return false;
     }
-    m_Cursor.Init(m_Device, m_DeviceContext);
 
-    // Media Foundation and the video processor touch the device from their own
-    // threads; multithread protection is required for a shared device.
-    ID3D11Multithread* multithread = nullptr;
-    if (SUCCEEDED(m_Device->QueryInterface(__uuidof(ID3D11Multithread), (void**)&multithread))) {
-        multithread->SetMultithreadProtected(TRUE);
-        multithread->Release();
+    // Resolve the requested global index to a monitor DEVICE NAME first.
+    WCHAR targetName[32] = {};
+    {
+        std::vector<std::wstring> seenNames;
+        IDXGIAdapter1* a1 = nullptr;
+        for (UINT a = 0; !targetName[0] && factory->EnumAdapters1(a, &a1) != DXGI_ERROR_NOT_FOUND; ++a) {
+            IDXGIOutput* out = nullptr;
+            for (UINT o = 0; a1->EnumOutputs(o, &out) != DXGI_ERROR_NOT_FOUND; ++o) {
+                DXGI_OUTPUT_DESC d{};
+                out->GetDesc(&d);
+                out->Release();
+                if (std::find(seenNames.begin(), seenNames.end(), d.DeviceName) != seenNames.end()) continue;
+                seenNames.emplace_back(d.DeviceName);
+                if (seenNames.size() - 1 == outputIndex) { wcscpy_s(targetName, d.DeviceName); break; }
+            }
+            a1->Release();
+        }
+    }
+    if (!targetName[0]) {
+        factory->Release();
+        std::cerr << "Display index " << outputIndex << " not found (use --list-displays)" << std::endl;
+        return false;
     }
 
-    if (!CreateDuplication()) {
+    // Grab the output object for the target monitor (any adapter that lists it).
+    IDXGIOutput1* targetOutput = nullptr;
+    UINT targetLocalIndex = 0;
+    {
+        IDXGIAdapter1* a1 = nullptr;
+        for (UINT a = 0; !targetOutput && factory->EnumAdapters1(a, &a1) != DXGI_ERROR_NOT_FOUND; ++a) {
+            IDXGIOutput* out = nullptr;
+            for (UINT o = 0; !targetOutput && a1->EnumOutputs(o, &out) != DXGI_ERROR_NOT_FOUND; ++o) {
+                DXGI_OUTPUT_DESC d{};
+                out->GetDesc(&d);
+                if (wcscmp(d.DeviceName, targetName) == 0) {
+                    out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&targetOutput);
+                    targetLocalIndex = o;
+                }
+                out->Release();
+            }
+            a1->Release();
+        }
+    }
+    if (!targetOutput) {
+        factory->Release();
+        std::cerr << "Could not open output for display " << outputIndex << std::endl;
+        return false;
+    }
+
+    // DXGI_ERROR_UNSUPPORTED means "this device's adapter does not composite the
+    // desktop" - so try a device from each adapter in turn until one is accepted.
+    IDXGIAdapter1* candidate = nullptr;
+    for (UINT a = 0; !m_DeskDupl && factory->EnumAdapters1(a, &candidate) != DXGI_ERROR_NOT_FOUND; ++a) {
+        DXGI_ADAPTER_DESC1 ad{};
+        candidate->GetDesc1(&ad);
+        char adapterName[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, adapterName, sizeof(adapterName) - 1, nullptr, nullptr);
+        if (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { candidate->Release(); continue; }
+
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_0 };
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        hr = D3D11CreateDevice(candidate, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, fl, 1,
+                               D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr)) {
+            std::cerr << "[capture] " << adapterName << ": device creation failed" << std::endl;
+            candidate->Release();
+            continue;
+        }
+
+        IDXGIOutputDuplication* dupl = nullptr;
+        hr = targetOutput->DuplicateOutput(dev, &dupl);
+        if (SUCCEEDED(hr) && dupl) {
+            dupl->Release();   // CreateDuplication makes the real one
+            m_Device = dev;
+            m_DeviceContext = ctx;
+            m_Adapter = candidate;          // reference transferred
+            m_AdapterOutput = targetLocalIndex;
+            m_Cursor.Init(m_Device, m_DeviceContext);
+            ID3D11Multithread* mt = nullptr;
+            if (SUCCEEDED(m_Device->QueryInterface(__uuidof(ID3D11Multithread), (void**)&mt))) {
+                mt->SetMultithreadProtected(TRUE);
+                mt->Release();
+            }
+            if (CreateDuplication()) {
+                std::cout << "[capture] Duplicating via " << adapterName << std::endl;
+                break;
+            }
+            m_Adapter = nullptr;
+            m_Device = nullptr; m_DeviceContext = nullptr;
+        } else {
+            std::cerr << "[capture] " << adapterName << " cannot duplicate (0x"
+                      << std::hex << hr << std::dec << "), trying next" << std::endl;
+        }
+        if (!m_DeskDupl) {
+            if (ctx) ctx->Release();
+            if (dev) dev->Release();
+            candidate->Release();
+        }
+    }
+    targetOutput->Release();
+    factory->Release();
+
+    if (!m_DeskDupl) {
+        std::cerr << "No adapter could duplicate display " << outputIndex << std::endl;
         Cleanup();
         return false;
     }
@@ -72,24 +187,11 @@ bool CaptureManager::CreateDuplication() {
     if (m_DeskDupl) { m_DeskDupl->Release(); m_DeskDupl = nullptr; }
     if (m_CopyTex) { m_CopyTex->Release(); m_CopyTex = nullptr; }
 
-    // Get DXGI Device (every step checked: EnumOutputs(0) legitimately fails
-    // on headless/RDP sessions and must fall back gracefully, not crash)
-    IDXGIDevice* dxgiDevice = nullptr;
-    hr = m_Device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
-    if (FAILED(hr) || !dxgiDevice) {
-        return false;
-    }
-
-    IDXGIAdapter* dxgiAdapter = nullptr;
-    hr = dxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&dxgiAdapter);
-    dxgiDevice->Release();
-    if (FAILED(hr) || !dxgiAdapter) {
-        return false;
-    }
+    // Use the adapter resolved in Initialize, and its LOCAL output index.
+    if (!m_Adapter) return false;
 
     IDXGIOutput* dxgiOutput = nullptr;
-    hr = dxgiAdapter->EnumOutputs(m_OutputIndex, &dxgiOutput);
-    dxgiAdapter->Release();
+    hr = m_Adapter->EnumOutputs(m_AdapterOutput, &dxgiOutput);
     if (FAILED(hr) || !dxgiOutput) {
         std::cerr << "Display index " << m_OutputIndex
                   << " not available (headless/RDP, or wrong --display index)" << std::endl;
@@ -115,7 +217,7 @@ bool CaptureManager::CreateDuplication() {
     dxgiOutput1->Release();
 
     if (FAILED(hr)) {
-        std::cerr << "Failed to duplicate output. Is running on proper GPU?" << std::endl;
+        std::cerr << "DuplicateOutput failed: 0x" << std::hex << hr << std::dec << std::endl;
         return false;
     }
 
@@ -206,6 +308,7 @@ void CaptureManager::Cleanup() {
     m_Cursor.Release();
     if (m_ComposedTex) { m_ComposedTex->Release(); m_ComposedTex = nullptr; }
     if (m_CopyTex) { m_CopyTex->Release(); m_CopyTex = nullptr; }
+    if (m_Adapter) { m_Adapter->Release(); m_Adapter = nullptr; }
     if (m_DeskDupl) { m_DeskDupl->Release(); m_DeskDupl = nullptr; }
     if (m_DeviceContext) { m_DeviceContext->Release(); m_DeviceContext = nullptr; }
     if (m_Device) { m_Device->Release(); m_Device = nullptr; }

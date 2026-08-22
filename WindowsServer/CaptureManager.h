@@ -54,6 +54,11 @@ private:
     ID3D11Device* m_Device;
     ID3D11DeviceContext* m_DeviceContext;
     IDXGIOutputDuplication* m_DeskDupl;
+    // The adapter that actually owns the captured output. On Optimus laptops
+    // the desktop lives on the iGPU while the default D3D adapter may be the
+    // dGPU, and duplication only works on the owning adapter.
+    IDXGIAdapter1* m_Adapter = nullptr;
+    UINT m_AdapterOutput = 0;   // output index within m_Adapter
     ID3D11Texture2D* m_CopyTex = nullptr;      // pristine desktop, no cursor
     ID3D11Texture2D* m_ComposedTex = nullptr;  // pristine + cursor: what we encode
     UINT m_Width = 0;

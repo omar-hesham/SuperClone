@@ -18,7 +18,13 @@ public:
     Encoder();
     ~Encoder();
 
-    bool Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps);
+    // Which hardware encoder to bind. Auto takes the first that activates.
+    // Omar's Quadro is known to crash under some workloads, so QSV must stay
+    // reachable with a single flag while sensitive work is on screen.
+    enum class Pref { Auto, QuickSync, Nvenc };
+
+    bool Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps,
+                    Pref pref = Pref::Auto);
 
     // Feeds one BGRA texture (must match Initialize dimensions). May return
     // true with empty output while a frame is still in the encoder pipeline.

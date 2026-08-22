@@ -28,15 +28,24 @@ int main(int argc, char* argv[]) {
     bool listDisplays = false;
     uint16_t wifiPort = 8081;
     UINT displayIndex = 0;
+    Encoder::Pref encoderPref = Encoder::Pref::Auto;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
         else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
         else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) displayIndex = UINT(std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--encoder") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (std::strcmp(v, "qsv") == 0 || std::strcmp(v, "intel") == 0) encoderPref = Encoder::Pref::QuickSync;
+            else if (std::strcmp(v, "nvenc") == 0 || std::strcmp(v, "nvidia") == 0) encoderPref = Encoder::Pref::Nvenc;
+        }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::cout << "SuperCloneServer [--display N] [--list-displays] [--test-pattern] [--wifi-port P]\n"
+            std::cout << "SuperCloneServer [--display N] [--list-displays] [--test-pattern]\n"
+                         "                 [--encoder auto|qsv|nvenc] [--wifi-port P]\n"
                       << "  --display N       which monitor to stream (0 = primary; use --list-displays)\n"
-                      << "                    point this at the virtual display for Extend mode\n";
+                      << "                    point this at the virtual display for Extend mode\n"
+                      << "  --encoder qsv     force Intel Quick Sync (use if the Quadro misbehaves)\n"
+                      << "  --encoder nvenc   force the NVIDIA encoder\n";
             return 0;
         }
     }
@@ -65,7 +74,7 @@ int main(int argc, char* argv[]) {
     if (!testPattern) {
         if (captureMgr.Initialize(displayIndex) &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
-                               60, 15'000'000 /*15 Mbit/s CBR*/)) {
+                               60, 15'000'000 /*15 Mbit/s CBR*/, encoderPref)) {
             capturePipeline = true;
         } else {
             std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
