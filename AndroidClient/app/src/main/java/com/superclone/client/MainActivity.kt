@@ -204,6 +204,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val surfaceLocation = IntArray(2)
     private val windowLocation = IntArray(2)
     private var pressureScale = 1f
+    // Palm rejection: once the M-Pencil has been seen, finger contacts are
+    // ignored so a resting hand cannot draw. Cleared when the pen leaves
+    // proximity for a while, so the tablet is still usable by touch alone.
+    private var lastStylusAtMs = 0L
+    private val stylusGraceMs = 1500L
+    private val stylusActive: Boolean
+        get() = android.os.SystemClock.elapsedRealtime() - lastStylusAtMs < stylusGraceMs
 
     /**
      * M-Pencil (and most styluses) report pressure in a device range whose max
@@ -215,9 +222,56 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return Math.pow(normalized.toDouble(), 0.7).toFloat()
     }
 
+    /** Index of the first stylus pointer in this event, or -1. */
+    private fun stylusIndex(ev: MotionEvent): Int {
+        for (i in 0 until ev.pointerCount) {
+            val t = ev.getToolType(i)
+            if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) return i
+        }
+        return -1
+    }
+
+    /** Maps a point in window coordinates to 0..1 over the letterboxed video. */
+    private fun sendPoint(action: Int, pointerId: Int, wx: Float, wy: Float, pressure: Float) {
+        surfaceView.getLocationInWindow(surfaceLocation)
+        window.decorView.getLocationInWindow(windowLocation)
+        val originX = (surfaceLocation[0] - windowLocation[0]).toFloat()
+        val originY = (surfaceLocation[1] - windowLocation[1]).toFloat()
+        val w = surfaceView.width.coerceAtLeast(1).toFloat()
+        val h = surfaceView.height.coerceAtLeast(1).toFloat()
+        val nx = ((wx - originX) / w).coerceIn(0f, 1f)
+        val ny = ((wy - originY) / h).coerceIn(0f, 1f)
+        connectionManager?.sendInput(action, pointerId, nx, ny, pressure)
+    }
+
+    /** Pen proximity: moves the Windows brush cursor without drawing. */
+    override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
+        event?.let { ev ->
+            val si = stylusIndex(ev)
+            if (si < 0) return super.onGenericMotionEvent(ev)
+            lastStylusAtMs = android.os.SystemClock.elapsedRealtime()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                    sendPoint(4 /*HOVER*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
+                MotionEvent.ACTION_HOVER_EXIT ->
+                    sendPoint(5 /*HOVER_EXIT*/, ev.getPointerId(si), ev.getX(si), ev.getY(si), 0f)
+            }
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         event?.let { ev ->
+            val si = stylusIndex(ev)
+            if (si >= 0) lastStylusAtMs = android.os.SystemClock.elapsedRealtime()
+
+            // Palm rejection: with the pen in play, finger contacts are the
+            // hand resting on the glass - never the intended input.
+            if (si < 0 && stylusActive) return true
+            val idx = if (si >= 0) si else 0
+
             if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                 // Full-rate delivery: without this Android batches touch samples
                 // to vsync and a fast pen stroke arrives chunky and late.
@@ -226,28 +280,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 pressureScale = if (range != null && range.max > 0.05f) 1f / range.max else 1f
             }
 
-            // Window-relative view origin: event coords are window coords, and
-            // view.x alone misses parent/inset offsets (this WAS the pen offset bug).
-            surfaceView.getLocationInWindow(surfaceLocation)
-            window.decorView.getLocationInWindow(windowLocation)
-            val originX = (surfaceLocation[0] - windowLocation[0]).toFloat()
-            val originY = (surfaceLocation[1] - windowLocation[1]).toFloat()
-            val w = surfaceView.width.coerceAtLeast(1).toFloat()
-            val h = surfaceView.height.coerceAtLeast(1).toFloat()
-            val pointerId = ev.getPointerId(0)
-
+            val pointerId = ev.getPointerId(idx)
             // Forward every batched historical sample - sending only the final
             // point per MOVE turns a smooth stroke into sparse, laggy segments.
             if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
                 for (i in 0 until ev.historySize) {
-                    val nx = ((ev.getHistoricalX(0, i) - originX) / w).coerceIn(0f, 1f)
-                    val ny = ((ev.getHistoricalY(0, i) - originY) / h).coerceIn(0f, 1f)
-                    connectionManager?.sendInput(2, pointerId, nx, ny, mapPressure(ev.getHistoricalPressure(0, i)))
+                    sendPoint(2, pointerId,
+                        ev.getHistoricalX(idx, i), ev.getHistoricalY(idx, i),
+                        mapPressure(ev.getHistoricalPressure(idx, i)))
                 }
             }
-            val nx = ((ev.x - originX) / w).coerceIn(0f, 1f)
-            val ny = ((ev.y - originY) / h).coerceIn(0f, 1f)
-            connectionManager?.sendInput(ev.actionMasked, pointerId, nx, ny, mapPressure(ev.pressure))
+            sendPoint(ev.actionMasked, pointerId, ev.getX(idx), ev.getY(idx),
+                      mapPressure(ev.getPressure(idx)))
         }
         return super.onTouchEvent(event)
     }

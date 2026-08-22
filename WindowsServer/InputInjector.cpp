@@ -46,6 +46,16 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
         flags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
         m_InContact = false;
         break;
+    case ACTION_HOVER:
+        // In range but not touching: Windows Ink moves the brush cursor and
+        // apps like Fresco show the brush outline under the pen tip.
+        flags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY;
+        m_InContact = false;
+        break;
+    case ACTION_HOVER_EXIT:
+        flags = POINTER_FLAG_UPDATE | POINTER_FLAG_PRIMARY;  // drops INRANGE
+        m_InContact = false;
+        break;
     default:
         return; // multi-pointer secondary actions: single-pen MVP ignores them
     }
@@ -55,7 +65,9 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
     pen.penMask = PEN_MASK_PRESSURE;
     const float pressure = std::min(1.0f, std::max(0.0f, ev.pressure));
     // Windows pen pressure range is 0..1024; contactless events carry 0.
-    pen.pressure = (ev.action == 1 || ev.action == 3) ? 0 : UINT32(pressure * 1024.0f);
+    const bool contactless = ev.action == 1 || ev.action == 3 ||
+                             ev.action == ACTION_HOVER || ev.action == ACTION_HOVER_EXIT;
+    pen.pressure = contactless ? 0 : UINT32(pressure * 1024.0f);
 
     const BOOL ok = InjectSyntheticPointerInput(m_Device, &info, 1);
     if (ev.action == 0) { // pen-down only: enough to verify placement, no spam

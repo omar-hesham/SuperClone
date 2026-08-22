@@ -59,8 +59,14 @@ struct FrameHeader {
     uint32_t payloadLen = 0;
 };
 
+// Pen actions beyond MotionEvent.actionMasked. 4/5 carry hover state so the
+// brush cursor tracks the pen before it touches the glass, the way a real pen
+// display behaves.
+constexpr uint8_t ACTION_HOVER = 4;        // in range, not in contact
+constexpr uint8_t ACTION_HOVER_EXIT = 5;   // pen left proximity
+
 struct InputEvent {
-    uint8_t action;    // MotionEvent.actionMasked (0=down 1=up 2=move 3=cancel)
+    uint8_t action;    // MotionEvent.actionMasked (0=down 1=up 2=move 3=cancel) or ACTION_HOVER*
     uint8_t pointerId;
     float   x;         // normalized 0..1 relative to the client surface
     float   y;
