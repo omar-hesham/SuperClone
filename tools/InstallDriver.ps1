@@ -1,0 +1,127 @@
+<#
+.SYNOPSIS
+  Installs the SuperClone IddCx virtual display driver (Extend mode, native 2456x1600).
+
+.DESCRIPTION
+  Unlike tools/VirtualDisplay.ps1 (which drives the third-party Amyuni adapter and
+  cannot attach a monitor without the vendor's tool), this installs OUR driver, so
+  the tablet gets its true native resolution.
+
+  Requires test-signing, because the package is self-signed rather than
+  WHQL-signed. Secure Boot is already off on this machine, so no firmware change
+  is needed - but enabling test-signing DOES need a reboot and puts a "Test Mode"
+  watermark in the desktop corner.
+
+.EXAMPLE
+  # ELEVATED PowerShell:
+  .\InstallDriver.ps1 -Action Prepare   # test-signing on + trust the cert  -> then REBOOT
+  .\InstallDriver.ps1 -Action Install   # after the reboot: install + create the display
+  .\InstallDriver.ps1 -Action Status
+  .\InstallDriver.ps1 -Action Uninstall
+#>
+param([ValidateSet('Prepare','Install','Status','Uninstall')][string]$Action = 'Status')
+
+$ErrorActionPreference = 'Stop'
+$root    = Split-Path $PSScriptRoot -Parent
+$pkgDir  = Join-Path $root 'WindowsDriver\x64\Debug\ScreenCloneIdd'
+$infPath = Join-Path $pkgDir 'ScreenCloneIdd.inf'
+$certPath= Join-Path $root 'WindowsDriver\x64\Debug\ScreenCloneIdd.cer'
+$HardwareId = 'Root\ScreenCloneIdd'
+
+function Assert-Elevated {
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run this from an ELEVATED PowerShell."
+    }
+}
+function Test-TestSigning {
+    ((bcdedit /enum '{current}' | Out-String) -match 'testsigning\s+Yes')
+}
+function Get-OurDevice {
+    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
+        Where-Object { $_.FriendlyName -match 'SuperClone' }
+}
+
+switch ($Action) {
+  'Status' {
+    "Package present : $(Test-Path $infPath)"
+    "Test-signing on : $(Test-TestSigning)"
+    $d = Get-OurDevice
+    if ($d) { "Device          : $($d.Status) - $($d.FriendlyName)" } else { "Device          : not installed" }
+    Add-Type -AssemblyName System.Windows.Forms
+    "Displays        : $([System.Windows.Forms.Screen]::AllScreens.Count)"
+    [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Primary, Bounds -AutoSize
+  }
+
+  'Prepare' {
+    Assert-Elevated
+    if (-not (Test-Path $certPath)) { throw "Test certificate missing: $certPath (build the driver first)" }
+    # Trust our self-signed test cert so Windows will load the package.
+    certutil -addstore -f Root $certPath | Out-Null
+    certutil -addstore -f TrustedPublisher $certPath | Out-Null
+    Write-Host "Test certificate trusted (Root + TrustedPublisher)." -ForegroundColor Green
+    bcdedit /set testsigning on | Out-Null
+    Write-Host "Test-signing enabled." -ForegroundColor Green
+    Write-Host "`nREBOOT NOW, then run:  .\InstallDriver.ps1 -Action Install" -ForegroundColor Cyan
+  }
+
+  'Install' {
+    Assert-Elevated
+    if (-not (Test-TestSigning)) { throw "Test-signing is still off. Run -Action Prepare and reboot first." }
+    if (-not (Test-Path $infPath)) { throw "Driver package missing: $infPath" }
+
+    Add-Type -AssemblyName System.Windows.Forms
+    $before = [System.Windows.Forms.Screen]::AllScreens.Count
+
+    pnputil /add-driver $infPath /install
+    # Root-enumerated devnode, same SetupAPI dance devcon does.
+    $src = @'
+using System; using System.Runtime.InteropServices;
+public class DevNode {
+  [StructLayout(LayoutKind.Sequential)] struct SP_DEVINFO_DATA { public int cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+  [DllImport("setupapi.dll", SetLastError=true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid g, IntPtr h);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiCreateDeviceInfoW(IntPtr h, string n, ref Guid g, string d, IntPtr w, uint f, ref SP_DEVINFO_DATA i);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr h, ref SP_DEVINFO_DATA i, uint p, byte[] b, uint s);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiCallClassInstaller(uint f, IntPtr h, ref SP_DEVINFO_DATA i);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiDestroyDeviceInfoList(IntPtr h);
+  [DllImport("newdev.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr w, string hw, string inf, uint f, out bool rb);
+  public static string Create(string hwid, string inf) {
+    Guid disp = new Guid("4D36E968-E325-11CE-BFC1-08002BE10318");
+    IntPtr set = SetupDiCreateDeviceInfoList(ref disp, IntPtr.Zero);
+    if (set == (IntPtr)(-1)) return "InfoList failed " + Marshal.GetLastWin32Error();
+    try {
+      var d = new SP_DEVINFO_DATA(); d.cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+      if (!SetupDiCreateDeviceInfoW(set, "Display", ref disp, null, IntPtr.Zero, 1, ref d)) return "CreateDeviceInfo failed " + Marshal.GetLastWin32Error();
+      byte[] b = System.Text.Encoding.Unicode.GetBytes(hwid + "\0\0");
+      if (!SetupDiSetDeviceRegistryPropertyW(set, ref d, 1, b, (uint)b.Length)) return "SetHardwareId failed " + Marshal.GetLastWin32Error();
+      if (!SetupDiCallClassInstaller(0x19, set, ref d)) return "RegisterDevice failed " + Marshal.GetLastWin32Error();
+      bool rb; if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hwid, inf, 1, out rb)) return "UpdateDriver failed " + Marshal.GetLastWin32Error();
+      return "OK";
+    } finally { SetupDiDestroyDeviceInfoList(set); }
+  }
+}
+'@
+    Add-Type -TypeDefinition $src -ErrorAction SilentlyContinue
+    $r = [DevNode]::Create($HardwareId, $infPath)
+    if ($r -ne 'OK') { throw $r }
+    Start-Sleep -Seconds 5
+
+    $d = Get-OurDevice
+    if ($d) { Write-Host "Device: $($d.Status) - $($d.FriendlyName)" -ForegroundColor Green }
+    $after = [System.Windows.Forms.Screen]::AllScreens.Count
+    Write-Host "`nDisplays: $before -> $after" -ForegroundColor Cyan
+    [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Primary, Bounds -AutoSize
+    if ($after -gt $before) {
+      Write-Host "SUCCESS. Set it to 'Extend these displays', then run:" -ForegroundColor Green
+      Write-Host "  SuperCloneServer.exe --display auto-virtual" -ForegroundColor Cyan
+    } else {
+      Write-Host "Driver installed but no monitor attached yet - check Device Manager for a yellow bang." -ForegroundColor Yellow
+    }
+  }
+
+  'Uninstall' {
+    Assert-Elevated
+    Get-OurDevice | ForEach-Object { pnputil /remove-device $_.InstanceId }
+    Write-Host "Removed. (Test-signing left ON; disable with: bcdedit /set testsigning off + reboot)" -ForegroundColor Green
+  }
+}
