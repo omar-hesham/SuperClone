@@ -58,9 +58,16 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
      * SPS/PPS and contains an IDR - the server sends one at every (re)connect;
      * everything before the first such frame is undecodable and dropped.
      */
+    // Rolling decode-cost measurement: this is the only stage left that can
+    // hold a frame, now that the server reports sub-millisecond encode+send.
+    private var statCount = 0
+    private var statDecodeNs = 0L
+    private var statInWaitNs = 0L
+
     fun decodeFrame(accessUnit: ByteArray, isConfig: Boolean) {
         val codec = decoder ?: return
         if (!isConfigured) return
+        val tStart = System.nanoTime()
 
         if (!seenKeyframe) {
             if (!isConfig) return // drop-until-keyframe
@@ -68,7 +75,9 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
         }
 
         try {
+            val tIn0 = System.nanoTime()
             val inIndex = codec.dequeueInputBuffer(10_000)
+            statInWaitNs += System.nanoTime() - tIn0
             if (inIndex >= 0) {
                 val buffer: ByteBuffer? = codec.getInputBuffer(inIndex)
                 buffer?.clear()
@@ -102,6 +111,13 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
             }
         } catch (e: Exception) {
             Log.e(tag, "Error decoding frame: ${e.message}")
+        }
+
+        statDecodeNs += System.nanoTime() - tStart
+        if (++statCount >= 120) {
+            Log.i(tag, "decode avg ${statDecodeNs / statCount / 1000}us " +
+                       "(input-wait ${statInWaitNs / statCount / 1000}us) over $statCount frames")
+            statCount = 0; statDecodeNs = 0; statInWaitNs = 0
         }
     }
 

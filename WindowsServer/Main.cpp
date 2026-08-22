@@ -145,6 +145,7 @@ int main(int argc, char* argv[]) {
     auto lastEncode = std::chrono::steady_clock::now() - frameInterval;
     bool pendingDirty = false;  // a captured change still waiting for the fps gate
     uint64_t statFrames = 0, statBytes = 0;
+    uint64_t statEncodeUs = 0, statSendUs = 0;   // per-stage cost, printed with the fps line
     auto statWindowStart = std::chrono::steady_clock::now();
 
     while (g_Running) {
@@ -215,10 +216,15 @@ int main(int argc, char* argv[]) {
             auto now = std::chrono::steady_clock::now();
             if (now - statWindowStart >= std::chrono::seconds(5)) {
                 double secs = std::chrono::duration<double>(now - statWindowStart).count();
+                const double n = statFrames ? double(statFrames) : 1.0;
                 std::cout << "[video] " << statFrames / secs << " fps, "
-                          << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s" << std::endl;
+                          << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s"
+                          << " | encode " << (statEncodeUs / n) / 1000.0 << "ms"
+                          << ", send " << (statSendUs / n) / 1000.0 << "ms" << std::endl;
                 statFrames = 0;
                 statBytes = 0;
+                statEncodeUs = 0;
+                statSendUs = 0;
                 statWindowStart = now;
             }
         }
