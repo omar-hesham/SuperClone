@@ -30,9 +30,13 @@ $HardwareId = 'Root\ScreenCloneIdd'
 
 function Assert-Elevated {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "Run this from an ELEVATED PowerShell."
-    }
+    if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return }
+    # Re-launch ourselves elevated rather than making the user find an admin
+    # prompt; -NoExit keeps the window open so the output stays readable.
+    Write-Host "Not elevated - requesting administrator rights..." -ForegroundColor Yellow
+    Start-Process powershell -Verb RunAs -ArgumentList @(
+        '-ExecutionPolicy','Bypass','-NoExit','-File', $PSCommandPath, '-Action', $Action)
+    exit
 }
 function Test-TestSigning {
     ((bcdedit /enum '{current}' | Out-String) -match 'testsigning\s+Yes')
