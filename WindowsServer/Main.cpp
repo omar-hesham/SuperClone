@@ -7,6 +7,7 @@
 #include "CaptureManager.h"
 #include "Encoder.h"
 #include "Protocol.h"
+#include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
 #include "Connection/ConnectionManager.h"
 
@@ -39,17 +40,43 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
+    // Capture/encoder come FIRST so the handshake advertises the true stream
+    // dimensions - the client letterboxes and maps touch from these.
+    CaptureManager captureMgr;
+    Encoder encoder;
+    bool capturePipeline = false;
+    if (!testPattern) {
+        if (captureMgr.Initialize() &&
+            encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
+                               60, 15'000'000 /*15 Mbit/s CBR*/)) {
+            capturePipeline = true;
+        } else {
+            std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
+            testPattern = true;
+        }
+    }
+
     ConnectionManager connectionMgr;
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
+    if (capturePipeline) {
+        config.width = uint16_t(captureMgr.Width());
+        config.height = uint16_t(captureMgr.Height());
+    }
+
+    const UINT injectWidth = capturePipeline ? captureMgr.Width() : UINT(GetSystemMetrics(SM_CXSCREEN));
+    const UINT injectHeight = capturePipeline ? captureMgr.Height() : UINT(GetSystemMetrics(SM_CYSCREEN));
+
+    InputInjector injector;
+    const bool penReady = injector.Initialize();
 
     std::atomic<uint64_t> inputCount{ 0 };
     if (!connectionMgr.Start(
             config,
-            [&inputCount](const InputEvent& ev) {
-                // Input injection lands in M4; prove the channel works for now.
+            [&injector, &inputCount, injectWidth, injectHeight, penReady](const InputEvent& ev) {
+                if (penReady) injector.Inject(ev, injectWidth, injectHeight);
                 uint64_t n = ++inputCount;
-                if (ev.action != 2 /*MOVE*/ || n % 60 == 0) {
+                if (ev.action == 0 || n % 300 == 0) {
                     std::cout << "[input] action=" << int(ev.action)
                               << " x=" << ev.x << " y=" << ev.y
                               << " p=" << ev.pressure << " (#" << n << ")" << std::endl;
@@ -82,22 +109,6 @@ int main(int argc, char* argv[]) {
     } else {
         std::cout << "[adb] adb.exe not found - USB mode unavailable, Wi-Fi only. "
                      "Set SUPERCLONE_ADB or install platform-tools." << std::endl;
-    }
-
-    CaptureManager captureMgr;
-    Encoder encoder;
-    bool capturePipeline = false;
-    if (!testPattern) {
-        // Encode at the CAPTURED desktop resolution; the tablet decoder follows
-        // the bitstream dimensions from SPS, not the negotiated hint.
-        if (captureMgr.Initialize() &&
-            encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
-                               config.fps, 15'000'000 /*15 Mbit/s CBR*/)) {
-            capturePipeline = true;
-        } else {
-            std::cerr << "Capture/encoder init failed - falling back to --test-pattern mode" << std::endl;
-            testPattern = true;
-        }
     }
 
     uint32_t syntheticSeq = 0;
@@ -174,6 +185,7 @@ int main(int argc, char* argv[]) {
     std::cout << "SuperClone Server stopping..." << std::endl;
     adbMgr.Stop();          // removes only our own reverse mapping
     connectionMgr.Stop();
+    injector.Shutdown();
     WSACleanup();
     return 0;
 }

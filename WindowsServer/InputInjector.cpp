@@ -1,0 +1,84 @@
+#include "InputInjector.h"
+#include <iostream>
+#include <algorithm>
+
+namespace superclone {
+
+bool InputInjector::Initialize() {
+    m_Device = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+    if (!m_Device) {
+        std::cerr << "[input] CreateSyntheticPointerDevice failed: " << GetLastError() << std::endl;
+        return false;
+    }
+    std::cout << "[input] Synthetic pen device ready (pressure-capable)" << std::endl;
+    return true;
+}
+
+void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHeight) {
+    if (!m_Device) return;
+
+    const float nx = std::min(1.0f, std::max(0.0f, ev.x));
+    const float ny = std::min(1.0f, std::max(0.0f, ev.y));
+
+    POINTER_TYPE_INFO info{};
+    info.type = PT_PEN;
+    POINTER_PEN_INFO& pen = info.penInfo;
+    pen.pointerInfo.pointerType = PT_PEN;
+    pen.pointerInfo.ptPixelLocation.x = LONG(nx * (screenWidth - 1));
+    pen.pointerInfo.ptPixelLocation.y = LONG(ny * (screenHeight - 1));
+
+    POINTER_FLAGS flags;
+    switch (ev.action) {
+    case 0: // ACTION_DOWN
+        flags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY;
+        m_InContact = true;
+        break;
+    case 2: // ACTION_MOVE
+        flags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY;
+        if (m_InContact) flags |= POINTER_FLAG_INCONTACT;
+        break;
+    case 1: // ACTION_UP
+        flags = POINTER_FLAG_UP | POINTER_FLAG_PRIMARY;
+        m_InContact = false;
+        break;
+    case 3: // ACTION_CANCEL
+        flags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+        m_InContact = false;
+        break;
+    default:
+        return; // multi-pointer secondary actions: single-pen MVP ignores them
+    }
+    pen.pointerInfo.pointerFlags = flags;
+
+    pen.penFlags = PEN_FLAG_NONE;
+    pen.penMask = PEN_MASK_PRESSURE;
+    const float pressure = std::min(1.0f, std::max(0.0f, ev.pressure));
+    // Windows pen pressure range is 0..1024; contactless events carry 0.
+    pen.pressure = (ev.action == 1 || ev.action == 3) ? 0 : UINT32(pressure * 1024.0f);
+
+    const BOOL ok = InjectSyntheticPointerInput(m_Device, &info, 1);
+    if (ev.action != 2) {
+        std::cout << "[pen] action=" << int(ev.action)
+                  << " -> px(" << pen.pointerInfo.ptPixelLocation.x
+                  << "," << pen.pointerInfo.ptPixelLocation.y
+                  << ") pressure=" << pen.pressure
+                  << (ok ? " ok" : " FAILED") << " err=" << (ok ? 0 : GetLastError()) << std::endl;
+    }
+    if (!ok) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::cerr << "[input] InjectSyntheticPointerInput failed: " << GetLastError()
+                      << " (elevated target window?)" << std::endl;
+        }
+    }
+}
+
+void InputInjector::Shutdown() {
+    if (m_Device) {
+        DestroySyntheticPointerDevice(m_Device);
+        m_Device = nullptr;
+    }
+}
+
+} // namespace superclone

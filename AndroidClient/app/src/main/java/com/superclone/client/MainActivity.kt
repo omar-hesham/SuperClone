@@ -109,6 +109,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 override fun onConnected(transportName: String, width: Int, height: Int, fps: Int) {
                     negotiatedWidth = width
                     negotiatedHeight = height
+                    runOnUiThread { applyAspectRatio(width, height) }
                 }
 
                 override fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray) {
@@ -155,14 +156,38 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Sizes the SurfaceView to the stream's aspect ratio, centered (letterbox).
+     * Without this a 16:9 desktop gets stretched onto the 2456x1600 panel and
+     * "loses" its true proportions.
+     */
+    private fun applyAspectRatio(videoWidth: Int, videoHeight: Int) {
+        val parent = surfaceView.parent as? View ?: return
+        if (parent.width == 0 || parent.height == 0) {
+            parent.post { applyAspectRatio(videoWidth, videoHeight) }
+            return
+        }
+        if (videoWidth <= 0 || videoHeight <= 0) return
+        val videoAspect = videoWidth.toFloat() / videoHeight
+        val parentAspect = parent.width.toFloat() / parent.height
+        val (w, h) = if (parentAspect > videoAspect) {
+            (parent.height * videoAspect).toInt() to parent.height
+        } else {
+            parent.width to (parent.width / videoAspect).toInt()
+        }
+        surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         event?.let {
+            // Normalize against the (letterboxed) video area, not the full panel,
+            // so a pen stroke lands exactly where it appears on screen.
             val w = surfaceView.width.coerceAtLeast(1).toFloat()
             val h = surfaceView.height.coerceAtLeast(1).toFloat()
-            connectionManager?.sendInput(
-                it.actionMasked, it.getPointerId(0),
-                it.x / w, it.y / h, it.pressure)
+            val nx = ((it.x - surfaceView.x) / w).coerceIn(0f, 1f)
+            val ny = ((it.y - surfaceView.y) / h).coerceIn(0f, 1f)
+            connectionManager?.sendInput(it.actionMasked, it.getPointerId(0), nx, ny, it.pressure)
         }
         return super.onTouchEvent(event)
     }

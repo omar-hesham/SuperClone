@@ -60,6 +60,7 @@
     <ClCompile Include="CaptureManager.cpp" />
     <ClCompile Include="Connection\ConnectionManager.cpp" />
     <ClCompile Include="Encoder.cpp" />
+    <ClCompile Include="InputInjector.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="Protocol.cpp" />
     <ClCompile Include="Transport\AdbProcess.cpp" />
@@ -69,6 +70,7 @@
     <ClInclude Include="CaptureManager.h" />
     <ClInclude Include="Connection\ConnectionManager.h" />
     <ClInclude Include="Encoder.h" />
+    <ClInclude Include="InputInjector.h" />
     <ClInclude Include="Protocol.h" />
     <ClInclude Include="Transport\AdbProcess.h" />
     <ClInclude Include="Transport\AdbTransportManager.h" />
