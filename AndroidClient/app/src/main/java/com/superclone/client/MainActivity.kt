@@ -178,16 +178,53 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
 
+    private val surfaceLocation = IntArray(2)
+    private val windowLocation = IntArray(2)
+    private var pressureScale = 1f
+
+    /**
+     * M-Pencil (and most styluses) report pressure in a device range whose max
+     * is below 1.0; raw forwarding made Fresco feel numb. Normalize to the
+     * device's actual range, then a gamma lift so light strokes respond.
+     */
+    private fun mapPressure(raw: Float): Float {
+        val normalized = (raw * pressureScale).coerceIn(0f, 1f)
+        return Math.pow(normalized.toDouble(), 0.7).toFloat()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent?): Boolean {
-        event?.let {
-            // Normalize against the (letterboxed) video area, not the full panel,
-            // so a pen stroke lands exactly where it appears on screen.
+        event?.let { ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                // Full-rate delivery: without this Android batches touch samples
+                // to vsync and a fast pen stroke arrives chunky and late.
+                surfaceView.requestUnbufferedDispatch(ev)
+                val range = ev.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, ev.source)
+                pressureScale = if (range != null && range.max > 0.05f) 1f / range.max else 1f
+            }
+
+            // Window-relative view origin: event coords are window coords, and
+            // view.x alone misses parent/inset offsets (this WAS the pen offset bug).
+            surfaceView.getLocationInWindow(surfaceLocation)
+            window.decorView.getLocationInWindow(windowLocation)
+            val originX = (surfaceLocation[0] - windowLocation[0]).toFloat()
+            val originY = (surfaceLocation[1] - windowLocation[1]).toFloat()
             val w = surfaceView.width.coerceAtLeast(1).toFloat()
             val h = surfaceView.height.coerceAtLeast(1).toFloat()
-            val nx = ((it.x - surfaceView.x) / w).coerceIn(0f, 1f)
-            val ny = ((it.y - surfaceView.y) / h).coerceIn(0f, 1f)
-            connectionManager?.sendInput(it.actionMasked, it.getPointerId(0), nx, ny, it.pressure)
+            val pointerId = ev.getPointerId(0)
+
+            // Forward every batched historical sample - sending only the final
+            // point per MOVE turns a smooth stroke into sparse, laggy segments.
+            if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                for (i in 0 until ev.historySize) {
+                    val nx = ((ev.getHistoricalX(0, i) - originX) / w).coerceIn(0f, 1f)
+                    val ny = ((ev.getHistoricalY(0, i) - originY) / h).coerceIn(0f, 1f)
+                    connectionManager?.sendInput(2, pointerId, nx, ny, mapPressure(ev.getHistoricalPressure(0, i)))
+                }
+            }
+            val nx = ((ev.x - originX) / w).coerceIn(0f, 1f)
+            val ny = ((ev.y - originY) / h).coerceIn(0f, 1f)
+            connectionManager?.sendInput(ev.actionMasked, pointerId, nx, ny, mapPressure(ev.pressure))
         }
         return super.onTouchEvent(event)
     }

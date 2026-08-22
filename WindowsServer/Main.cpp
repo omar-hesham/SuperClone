@@ -33,6 +33,9 @@ int main(int argc, char* argv[]) {
 
     std::cout << "SuperClone Server starting..." << (testPattern ? " [test-pattern mode]" : "") << std::endl;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
+    // Physical-pixel coordinates everywhere (capture, metrics, pen injection),
+    // regardless of per-monitor display scaling.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
