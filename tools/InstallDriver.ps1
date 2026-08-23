@@ -19,7 +19,7 @@
   .\InstallDriver.ps1 -Action Status
   .\InstallDriver.ps1 -Action Uninstall
 #>
-param([ValidateSet('Prepare','Install','Status','Uninstall')][string]$Action = 'Status')
+param([ValidateSet('Prepare','Install','Reset','Status','Uninstall')][string]$Action = 'Status')
 
 $ErrorActionPreference = 'Stop'
 $root    = Split-Path $PSScriptRoot -Parent
@@ -151,6 +151,27 @@ public class DevNode {
     } else {
       Write-Host "Driver installed but no monitor attached yet - check Device Manager for a yellow bang." -ForegroundColor Yellow
     }
+  }
+
+  'Reset' {
+    Assert-Elevated
+    # Remove EVERY devnode bound to our INF, whatever it is called, then leave
+    # the caller to run -Action Install once for a single clean display.
+    $inf = Get-OurPublishedInf
+    if (-not $inf) { throw "Our driver package is not in the driver store." }
+    $ids = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'ROOT\DISPLAY\*' -and
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' `
+            -ErrorAction SilentlyContinue).Data -eq $inf
+    } | Select-Object -ExpandProperty InstanceId
+    Write-Host "Found $($ids.Count) SuperClone devnode(s) bound to $inf"
+    foreach ($id in $ids) { Write-Host "  removing $id"; pnputil /remove-device $id | Out-Null }
+    Start-Sleep -Seconds 4
+    Add-Type -AssemblyName System.Windows.Forms
+    Write-Host "Displays now: $([System.Windows.Forms.Screen]::AllScreens.Count)" -ForegroundColor Cyan
+    [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Bounds -AutoSize
+    Write-Host "Now run:  .\InstallDriver.ps1 -Action Install" -ForegroundColor Cyan
+    Write-Host "`nPress Enter to close..." -ForegroundColor DarkGray; [void](Read-Host)
   }
 
   'Uninstall' {
