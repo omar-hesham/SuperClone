@@ -32,6 +32,7 @@ const wchar_t* const kVirtualAdapterMarkers[] = {
     L"idd",           // usbmmIdd and friends
     L"spacedesk",
     L"superdisplay",
+    L"screen clone",  // our own IddCx driver
     L"amyuni",
     L"parsec-vdd",
     L"mirroring",     // legacy Miracast/remote mirrors
