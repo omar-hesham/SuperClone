@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusText: TextView
+    private lateinit var inkOverlay: InkOverlay
     private lateinit var prefs: SharedPreferences
     private var connectionManager: ConnectionManager? = null
     @Volatile private var videoDecoder: VideoDecoder? = null
@@ -52,6 +53,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val root = FrameLayout(this)
         surfaceView = SurfaceView(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        // Local pen feedback sits ON TOP of the video: the stroke appears the
+        // instant the pen moves, while the real ink arrives a round trip later.
+        inkOverlay = InkOverlay(this)
+        root.addView(inkOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
         statusText = TextView(this).apply {
@@ -314,6 +321,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val mapping = currentSurfaceMapping()
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    inkOverlay.onHover(ev.getX(si), ev.getY(si))
                     val samples = ArrayList<InputSample>(ev.historySize + 1)
                     for (i in 0 until ev.historySize) {
                         samples.add(mapPoint(mapping, 4 /*HOVER*/, pointerId,
@@ -323,9 +331,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         ev.getX(si), ev.getY(si), 0f))
                     connectionManager?.sendInputBatch(samples)
                 }
-                MotionEvent.ACTION_HOVER_EXIT -> connectionManager?.sendInputBatch(listOf(
+                MotionEvent.ACTION_HOVER_EXIT -> inkOverlay.onHoverExit().also { connectionManager?.sendInputBatch(listOf(
                     mapPoint(mapping, 5 /*HOVER_EXIT*/, pointerId,
-                        ev.getX(si), ev.getY(si), 0f)))
+                        ev.getX(si), ev.getY(si), 0f))) }
             }
             return true
         }
