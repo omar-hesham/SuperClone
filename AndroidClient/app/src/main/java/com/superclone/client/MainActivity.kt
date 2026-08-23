@@ -341,7 +341,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     @SuppressLint("ClickableViewAccessibility")
+    private var uiTouchNs = 0L
+    private var uiTouchCount = 0
+
     override fun onTouchEvent(event: MotionEvent?): Boolean {
+        val tTouch0 = System.nanoTime()
         event?.let { ev ->
             val si = stylusIndex(ev)
             if (si >= 0) lastStylusAtMs = android.os.SystemClock.elapsedRealtime()
@@ -405,6 +409,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> inkOverlay.onUp()
                 }
             }
+        }
+        // The UI thread is where the instant line lives. If anything here
+        // blocks - the send queue, the overlay - the local ink freezes exactly
+        // when the pen is moving fastest, which is when it matters most.
+        uiTouchNs += System.nanoTime() - tTouch0
+        if (++uiTouchCount >= 240) {
+            android.util.Log.i("SuperClone_UI",
+                "touch handler ${uiTouchNs / uiTouchCount / 1000}us avg over $uiTouchCount events")
+            uiTouchNs = 0; uiTouchCount = 0
         }
         return super.onTouchEvent(event)
     }
