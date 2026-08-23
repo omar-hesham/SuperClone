@@ -14,6 +14,7 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     private var isConfigured = false
     private var seenKeyframe = false
     @Volatile private var stopRequested = false
+    private var outputThread: Thread? = null
 
     fun start() {
         stopRequested = false
@@ -39,6 +40,8 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                 try {
                     codec.configure(format, surface, null, 0)
                     codec.start()
+                    outputThread = Thread({ drainLoop(codec) }, "superclone-decoder-out")
+                        .apply { isDaemon = true; start() }
                 } catch (e: Exception) {
                     try { codec.release() } catch (_: Exception) {}
                     throw e
@@ -67,6 +70,9 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     private var statDecodeNs = 0L
     private var statInWaitNs = 0L
     private var statRendered = 0
+    private var statDecodeUsTotal = 0L
+    private var statDecodeSamples = 0L
+    private var statDecodeUsWorst = 0L
     private var statDroppedOutput = 0
 
     fun decodeFrame(accessUnit: ByteArray, isConfig: Boolean) {
@@ -108,36 +114,70 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
             if (stopRequested) return
             if (!seenKeyframe) seenKeyframe = true
 
-            // Render only the NEWEST ready frame: submitting a backlog to the
-            // Surface makes SurfaceFlinger queue stale images and adds a frame
-            // of visible lag per backlogged buffer. Older ones are dropped
-            // (render=false) - they are already decoded, so dropping them here
-            // is safe (unlike dropping compressed reference frames).
-            val info = MediaCodec.BufferInfo()
-            var pending = codec.dequeueOutputBuffer(info, 8_000)
-            while (pending >= 0) {
-                val next = codec.dequeueOutputBuffer(info, 0)
-                if (next >= 0) {
-                    codec.releaseOutputBuffer(pending, false) // stale, discard
-                    statDroppedOutput++
-                    pending = next
-                } else {
-                    codec.releaseOutputBuffer(pending, true)  // newest, show it
-                    statRendered++
-                    break
-                }
-            }
         } catch (e: Exception) {
             Log.e(tag, "Error decoding frame: ${e.message}")
         }
 
         statDecodeNs += System.nanoTime() - tStart
         if (++statCount >= 120) {
-            Log.i(tag, "decode avg ${statDecodeNs / statCount / 1000}us " +
-                       "(input-wait ${statInWaitNs / statCount / 1000}us) " +
-                       "rendered=$statRendered dropped-output=$statDroppedOutput over $statCount frames")
+            Log.i(tag, "submit avg ${statDecodeNs / statCount / 1000}us " +
+                       "(input-wait ${statInWaitNs / statCount / 1000}us) over $statCount frames")
             statCount = 0; statDecodeNs = 0; statInWaitNs = 0
-            statRendered = 0; statDroppedOutput = 0
+        }
+    }
+
+
+    /**
+     * Output lives on its own thread, and that is the entire point.
+     *
+     * Draining only after submitting the next input meant a frame finished
+     * decoding in ~1.5ms and then sat in the codec for the rest of the frame
+     * interval, because nobody asked for it until the following frame arrived.
+     * Measured on the MatePad: 17.7ms average from queueInputBuffer to
+     * releaseOutputBuffer, worst 42ms - larger than capture, encode and send on
+     * the PC combined. Asking continuously hands each frame to the Surface the
+     * moment it is ready.
+     */
+    private fun drainLoop(codec: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        var rendered = 0
+        var ageTotalUs = 0L
+        var ageSamples = 0L
+        var ageWorstUs = 0L
+        var dropped = 0
+
+        while (!stopRequested) {
+            val index = try {
+                codec.dequeueOutputBuffer(info, 10_000)
+            } catch (e: IllegalStateException) {
+                return   // codec torn down under us
+            }
+            if (index < 0) continue
+
+            // Still drop a backlog if one ever forms: queuing stale images to
+            // the Surface costs a frame of visible lag per buffer.
+            var pending = index
+            while (true) {
+                val next = try { codec.dequeueOutputBuffer(info, 0) } catch (e: IllegalStateException) { return }
+                if (next < 0) break
+                try { codec.releaseOutputBuffer(pending, false) } catch (e: IllegalStateException) { return }
+                dropped++
+                pending = next
+            }
+
+            val ageUs = System.nanoTime() / 1000 - info.presentationTimeUs
+            if (ageUs in 0..2_000_000) {
+                ageTotalUs += ageUs
+                ageSamples++
+                if (ageUs > ageWorstUs) ageWorstUs = ageUs
+            }
+            try { codec.releaseOutputBuffer(pending, true) } catch (e: IllegalStateException) { return }
+
+            if (++rendered >= 120) {
+                Log.i(tag, "on-tablet ${if (ageSamples > 0) ageTotalUs / ageSamples else 0}us avg, " +
+                           "${ageWorstUs}us worst | rendered=$rendered dropped-output=$dropped")
+                rendered = 0; ageTotalUs = 0; ageSamples = 0; ageWorstUs = 0; dropped = 0
+            }
         }
     }
 
@@ -149,6 +189,9 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
     fun stop() {
         stopRequested = true
         isConfigured = false
+        // Join BEFORE release: the drain thread is inside dequeueOutputBuffer.
+        try { outputThread?.join(500) } catch (_: InterruptedException) {}
+        outputThread = null
         try {
             decoder?.stop()
             decoder?.release()
