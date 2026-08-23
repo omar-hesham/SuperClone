@@ -23,7 +23,12 @@ public:
     // reachable with a single flag while sensitive work is on screen.
     enum class Pref { Auto, QuickSync, Nvenc };
 
-    bool Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps,
+    // srcWidth/srcHeight are the captured desktop size; width/height are what
+    // we actually ENCODE. Encoding smaller than we capture is free (the D3D11
+    // video processor scales during the BGRA->NV12 blit) and is the difference
+    // between a smooth third monitor and a slideshow on a Skylake iGPU.
+    bool Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
+                    UINT width, UINT height, UINT fps, UINT bitrateBps,
                     Pref pref = Pref::Auto);
 
     // Feeds one BGRA texture (must match Initialize dimensions). May return
@@ -61,8 +66,10 @@ private:
     ID3D11VideoProcessorOutputView* m_Nv12Views[NV12_POOL] = {};
     int m_PoolIndex = 0;
 
-    UINT m_Width = 0;
+    UINT m_Width = 0;      // encoded size
     UINT m_Height = 0;
+    UINT m_SrcWidth = 0;   // captured size fed to the video processor
+    UINT m_SrcHeight = 0;
     UINT m_Fps = 60;
     LONGLONG m_NextTimestamp = 0;    // 100ns units
     int m_NeedInputCredits = 0;      // pending METransformNeedInput events

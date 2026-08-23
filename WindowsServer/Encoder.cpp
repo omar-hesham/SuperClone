@@ -26,7 +26,8 @@ static void SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value) {
     api->SetValue(&guid, &v); // best effort - not every encoder exposes every knob
 }
 
-bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fps, UINT bitrateBps,
+bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
+                         UINT width, UINT height, UINT fps, UINT bitrateBps,
                          Pref pref) {
     if (!m_MFStarted || !pDevice) {
         std::cerr << "[encoder] MFStartup failed or no device" << std::endl;
@@ -36,6 +37,8 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT width, UINT height, UINT fp
     m_pDevice->GetImmediateContext(&m_pContext);
     m_Width = width;
     m_Height = height;
+    m_SrcWidth = srcWidth ? srcWidth : width;
+    m_SrcHeight = srcHeight ? srcHeight : height;
     m_Fps = fps ? fps : 60;
 
     HRESULT hr = MFCreateDXGIDeviceManager(&m_ResetToken, &m_pDeviceManager);
@@ -191,8 +194,8 @@ bool Encoder::CreateVideoProcessor(ID3D11Device* pDevice) {
 
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
     desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    desc.InputWidth = m_Width;
-    desc.InputHeight = m_Height;
+    desc.InputWidth = m_SrcWidth;
+    desc.InputHeight = m_SrcHeight;
     desc.OutputWidth = m_Width;
     desc.OutputHeight = m_Height;
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;

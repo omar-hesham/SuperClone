@@ -43,6 +43,10 @@ int main(int argc, char* argv[]) {
     uint16_t wifiPort = 8081;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
+    // Encode scale: 1.0 = pixel-exact, lower trades sharpness for a smoother
+    // picture. The display stays at full resolution either way - only the
+    // encoded stream shrinks, and the tablet scales it back up.
+    double encodeScale = 1.0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
         else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
@@ -55,6 +59,13 @@ int main(int argc, char* argv[]) {
             }
         }
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;
+            else if (std::strcmp(v, "balanced") == 0) encodeScale = 0.75;
+            else if (std::strcmp(v, "smooth") == 0)   encodeScale = 0.6;
+            else encodeScale = std::min(1.0, std::max(0.4, atof(v)));
+        }
         else if (std::strcmp(argv[i], "--encoder") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "qsv") == 0 || std::strcmp(v, "intel") == 0) encoderPref = Encoder::Pref::QuickSync;
@@ -137,9 +148,22 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
 
+        // H.264 wants even dimensions; round to a multiple of 16 so the
+        // encoder never pads internally.
+        auto roundTo16 = [](double v) { return UINT((UINT(v) + 8) / 16 * 16); };
+        const UINT encW = encodeScale >= 0.999 ? captureMgr.Width()
+                                               : roundTo16(captureMgr.Width() * encodeScale);
+        const UINT encH = encodeScale >= 0.999 ? captureMgr.Height()
+                                               : roundTo16(captureMgr.Height() * encodeScale);
+        if (encW != captureMgr.Width()) {
+            std::cout << "[quality] encoding " << encW << "x" << encH
+                      << " from a " << captureMgr.Width() << "x" << captureMgr.Height()
+                      << " display (GPU scales during BGRA->NV12)" << std::endl;
+        }
         if (captureMgr.GetDevice() &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
-                               60, VideoBitrateFor(captureMgr.Width(), captureMgr.Height()), encoderPref)) {
+                               encW, encH,
+                               60, VideoBitrateFor(encW, encH), encoderPref)) {
             capturePipeline = true;
         } else {
             captureMgr.Cleanup();
@@ -264,8 +288,14 @@ int main(int argc, char* argv[]) {
                     char devName[64]{};
                     WideCharToMultiByte(CP_UTF8, 0, captureMgr.DeviceName().c_str(), -1,
                                         devName, sizeof(devName) - 1, nullptr, nullptr);
+                    // Hot-plug re-init must honour the same quality choice and
+                    // the same resolution-scaled bitrate as the initial setup.
+                    const UINT rW = encodeScale >= 0.999 ? captureMgr.Width()
+                                    : UINT((UINT(captureMgr.Width() * encodeScale) + 8) / 16 * 16);
+                    const UINT rH = encodeScale >= 0.999 ? captureMgr.Height()
+                                    : UINT((UINT(captureMgr.Height() * encodeScale) + 8) / 16 * 16);
                     if (encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
-                                           60, 15'000'000, encoderPref)) {
+                                           rW, rH, 60, VideoBitrateFor(rW, rH), encoderPref)) {
                         capturePipeline = true;
                         injectWidth = captureMgr.Width();
                         injectHeight = captureMgr.Height();
