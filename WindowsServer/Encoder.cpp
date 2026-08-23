@@ -200,9 +200,19 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
                           eAVEncCommonRateControlMode_CBR, "RateControlMode=CBR");
         SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonMeanBitRate, bitrateBps, "MeanBitRate");
         SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount=0");
-        // Speed over quality: on Intel this maps to TargetUsage. 90 keeps the
-        // fixed-function encoder on its fastest path.
-        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonQualityVsSpeed, 90, "QualityVsSpeed=90");
+        // 0..100 where LOWER favours speed (higher = more quality, slower).
+        // Two reviewers disagreed on the direction, so it is overridable and
+        // was settled by measurement - see SUPERCLONE_QVS.
+        UINT32 qvs = 0;   // measured: 1.84ms vs 1.97-2.34ms at 90 (lower = faster)
+        {
+            char buf[16]{};
+            size_t n = 0;
+            if (getenv_s(&n, buf, sizeof(buf), "SUPERCLONE_QVS") == 0 && n > 0) {
+                qvs = UINT32(atoi(buf));
+            }
+        }
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonQualityVsSpeed, qvs, "QualityVsSpeed");
+        std::cout << "[encoder] QualityVsSpeed=" << qvs << std::endl;
 
         // A 2-second IDR interval costs a 10-20ms spike every 120 frames, which
         // is exactly the kind of hitch that reads as stutter. Prefer rolling
