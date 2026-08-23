@@ -376,6 +376,35 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             samples.add(mapPoint(mapping, ev.actionMasked, pointerId,
                 ev.getX(idx), ev.getY(idx), mapPressure(ev.getPressure(idx))))
             connectionManager?.sendInputBatch(samples)
+
+            // Draw the stroke locally, right now, before any of it leaves the
+            // tablet. This is the whole reason the overlay exists: the ink that
+            // comes back from Fresco is a full round trip behind the pen, and
+            // without a local line under the tip that trip is all you feel.
+            // Draw exactly what we send, no more and no less. Gating this on a
+            // confirmed TOOL_TYPE_STYLUS while the send path used any pointer
+            // meant that whenever the pen reported itself as a plain touch -
+            // which this digitizer does intermittently - the stroke reached
+            // Fresco but no local line appeared. That is the "sometimes yes,
+            // sometimes no" Omar saw. Palm rejection above already decided what
+            // counts as input; this must not second-guess it.
+            run {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN ->
+                        inkOverlay.onDown(ev.getX(idx), ev.getY(idx),
+                                          mapPressure(ev.getPressure(idx)))
+                    MotionEvent.ACTION_MOVE -> {
+                        for (i in 0 until ev.historySize) {
+                            inkOverlay.onMove(ev.getHistoricalX(idx, i),
+                                              ev.getHistoricalY(idx, i),
+                                              mapPressure(ev.getHistoricalPressure(idx, i)))
+                        }
+                        inkOverlay.onMove(ev.getX(idx), ev.getY(idx),
+                                          mapPressure(ev.getPressure(idx)))
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> inkOverlay.onUp()
+                }
+            }
         }
         return super.onTouchEvent(event)
     }
