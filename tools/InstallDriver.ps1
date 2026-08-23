@@ -42,8 +42,20 @@ function Test-TestSigning {
     ((bcdedit /enum '{current}' | Out-String) -match 'testsigning\s+Yes')
 }
 function Get-OurDevice {
-    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
-        Where-Object { $_.FriendlyName -match 'SuperClone' }
+    # Match on the bound INF, not the friendly name: a devnode that has not
+    # finished installing still reports a generic name.
+    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'ROOT\DISPLAY\*' -and
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' `
+            -ErrorAction SilentlyContinue).Data -eq (Get-OurPublishedInf)
+    }
+}
+
+function Get-OurPublishedInf {
+    (pnputil /enum-drivers | Out-String) -split "(?=Published Name)" |
+        Where-Object { $_ -match 'screencloneidd\.inf' } |
+        ForEach-Object { if ($_ -match 'Published Name:\s*(\S+)') { $Matches[1] } } |
+        Select-Object -First 1
 }
 
 switch ($Action) {
@@ -84,8 +96,17 @@ switch ($Action) {
     if (-not (Test-Path $infPath)) { throw "Driver package missing: $infPath" }
 
     Add-Type -AssemblyName System.Windows.Forms
-    $before = [System.Windows.Forms.Screen]::AllScreens.Count
 
+    # ONE virtual display, always. Every previous run left its own devnode
+    # behind, which is how a 2-monitor desk ended up showing six.
+    $stale = @(Get-OurDevice)
+    if ($stale.Count -gt 0) {
+        Write-Host "Removing $($stale.Count) existing SuperClone display(s) first..." -ForegroundColor Yellow
+        $stale | ForEach-Object { pnputil /remove-device $_.InstanceId | Out-Null }
+        Start-Sleep -Seconds 3
+    }
+
+    $before = [System.Windows.Forms.Screen]::AllScreens.Count
     pnputil /add-driver $infPath /install
     # Root-enumerated devnode, same SetupAPI dance devcon does.
     $src = @'
@@ -117,7 +138,7 @@ public class DevNode {
     Add-Type -TypeDefinition $src -ErrorAction SilentlyContinue
     $r = [DevNode]::Create($HardwareId, $infPath)
     if ($r -ne 'OK') { throw $r }
-    Start-Sleep -Seconds 5
+    for ($i = 0; $i -lt 15 -and [System.Windows.Forms.Screen]::AllScreens.Count -le $before; $i++) { Start-Sleep -Seconds 1 }
 
     $d = Get-OurDevice
     if ($d) { Write-Host "Device: $($d.Status) - $($d.FriendlyName)" -ForegroundColor Green }

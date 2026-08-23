@@ -39,8 +39,20 @@ HKR,,"UpperFilters",%REG_MULTI_SZ%,"IndirectKmd"
 HKR,"WUDF","DeviceGroupId",%REG_SZ%,"ScreenCloneIddGroup"
 
 [ScreenClone_Install.NT.Services]
-Include=WUDFRD.inf
-Needs=WUDFRD.NT.Services
+; Windows 10 does not resolve "Include=WUDFRD.inf / Needs=WUDFRD.NT.Services"
+; here - setupapi.dev.log reports "Could not include WUDFRD.inf" and then
+; "No INF AddService directives contained the flag SPSVCINST_ASSOCSERVICE",
+; leaving the devnode with no function driver. Declare the reflector service
+; explicitly instead; 0x000001fa carries SPSVCINST_ASSOCSERVICE.
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName   = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+LoadOrderGroup = Base
 
 [ScreenClone_Install.NT.Wdf]
 UmdfService=ScreenCloneIdd,ScreenCloneIdd_Service
