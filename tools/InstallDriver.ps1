@@ -64,9 +64,18 @@ switch ($Action) {
     certutil -addstore -f Root $certPath | Out-Null
     certutil -addstore -f TrustedPublisher $certPath | Out-Null
     Write-Host "Test certificate trusted (Root + TrustedPublisher)." -ForegroundColor Green
-    bcdedit /set testsigning on | Out-Null
-    Write-Host "Test-signing enabled." -ForegroundColor Green
-    Write-Host "`nREBOOT NOW, then run:  .\InstallDriver.ps1 -Action Install" -ForegroundColor Cyan
+    $out = bcdedit /set testsigning on 2>&1 | Out-String
+    Write-Host $out.Trim()
+    # Read it straight back: a silent failure here is why the first attempt
+    # looked fine but the driver was still refused after a reboot.
+    if (Test-TestSigning) {
+        Write-Host "VERIFIED: test-signing is now ON." -ForegroundColor Green
+        Write-Host "`nREBOOT NOW, then run:  .\InstallDriver.ps1 -Action Install" -ForegroundColor Cyan
+    } else {
+        Write-Host "FAILED: test-signing is still OFF after the command above." -ForegroundColor Red
+        Write-Host "If it says the value is protected by Secure Boot policy, Secure Boot is on." -ForegroundColor Yellow
+    }
+    Write-Host "`nPress Enter to close..." -ForegroundColor DarkGray; [void](Read-Host)
   }
 
   'Install' {
