@@ -18,6 +18,16 @@ using namespace superclone;
 
 static std::atomic<bool> g_Running = true;
 
+// 15 Mbit/s was tuned for 1080p. The native tablet mode is 2456x1600 - nearly
+// double the pixels - and keeping the old figure starved it, which shows up as
+// mush plus dropped frames rather than as a lower number.
+static UINT VideoBitrateFor(UINT w, UINT h) {
+    const double pixels = double(w) * double(h);
+    const double perPixel = 15'000'000.0 / (1920.0 * 1080.0);
+    const double scaled = pixels * perPixel;
+    return UINT(std::min(40'000'000.0, std::max(10'000'000.0, scaled)));
+}
+
 static BOOL WINAPI ConsoleHandler(DWORD signal) {
     if (signal == CTRL_C_EVENT || signal == CTRL_CLOSE_EVENT) {
         g_Running = false;
@@ -129,7 +139,7 @@ int main(int argc, char* argv[]) {
 
         if (captureMgr.GetDevice() &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
-                               60, 15'000'000 /*15 Mbit/s CBR*/, encoderPref)) {
+                               60, VideoBitrateFor(captureMgr.Width(), captureMgr.Height()), encoderPref)) {
             capturePipeline = true;
         } else {
             captureMgr.Cleanup();
