@@ -46,16 +46,19 @@ function Get-OurDevice {
     # finished installing still reports a generic name.
     Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
         $_.InstanceId -like 'ROOT\DISPLAY\*' -and
+        (Get-OurPublishedInf) -contains
         (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' `
-            -ErrorAction SilentlyContinue).Data -eq (Get-OurPublishedInf)
+            -ErrorAction SilentlyContinue).Data
     }
 }
 
 function Get-OurPublishedInf {
-    (pnputil /enum-drivers | Out-String) -split "(?=Published Name)" |
+    # Rebuilding restages the package under a NEW oemNN name while the old one
+    # stays in the store, so devnodes can be bound to any of them. Return them
+    # ALL - matching only the first found zero devices to clean up.
+    , @((pnputil /enum-drivers | Out-String) -split "(?=Published Name)" |
         Where-Object { $_ -match 'screencloneidd\.inf' } |
-        ForEach-Object { if ($_ -match 'Published Name:\s*(\S+)') { $Matches[1] } } |
-        Select-Object -First 1
+        ForEach-Object { if ($_ -match 'Published Name:\s*(\S+)') { $Matches[1] } })
 }
 
 switch ($Action) {
@@ -157,14 +160,11 @@ public class DevNode {
     Assert-Elevated
     # Remove EVERY devnode bound to our INF, whatever it is called, then leave
     # the caller to run -Action Install once for a single clean display.
-    $inf = Get-OurPublishedInf
-    if (-not $inf) { throw "Our driver package is not in the driver store." }
-    $ids = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-        $_.InstanceId -like 'ROOT\DISPLAY\*' -and
-        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' `
-            -ErrorAction SilentlyContinue).Data -eq $inf
-    } | Select-Object -ExpandProperty InstanceId
-    Write-Host "Found $($ids.Count) SuperClone devnode(s) bound to $inf"
+    $infs = Get-OurPublishedInf
+    if (-not $infs -or $infs.Count -eq 0) { throw "Our driver package is not in the driver store." }
+    Write-Host "Our package is staged as: $($infs -join ', ')"
+    $ids = @(Get-OurDevice | Select-Object -ExpandProperty InstanceId)
+    Write-Host "Found $($ids.Count) SuperClone devnode(s)"
     foreach ($id in $ids) { Write-Host "  removing $id"; pnputil /remove-device $id | Out-Null }
     Start-Sleep -Seconds 4
     Add-Type -AssemblyName System.Windows.Forms
