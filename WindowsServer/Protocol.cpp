@@ -206,11 +206,24 @@ void ProtocolSession::ReaderLoop() {
     uint64_t inputSamples = 0;
     uint16_t maxInputBatch = 0;
 
+    ULONGLONG inputWindowStart = GetTickCount64();
+    ULONGLONG lastInputTick = 0;
+    ULONGLONG maxInputGap = 0;   // the stall we are hunting: a burst means a gap before it
     auto recordInputMessage = [&](uint16_t samples) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (lastInputTick && nowTick - lastInputTick > maxInputGap) maxInputGap = nowTick - lastInputTick;
+        lastInputTick = nowTick;
         ++inputMessages;
         inputSamples += samples;
         if (samples > maxInputBatch) maxInputBatch = samples;
         if (inputMessages >= 120) {
+            // Samples per second is what actually decides stroke smoothness -
+            // a 60Hz pen feels chunky, 120Hz+ feels like a pen.
+            const ULONGLONG elapsed = GetTickCount64() - inputWindowStart;
+            std::cout << "[input-rate] " << (elapsed ? inputSamples * 1000.0 / elapsed : 0.0)
+                      << " samples/s, worst gap " << maxInputGap << "ms" << std::endl;
+            maxInputGap = 0;
+            inputWindowStart = GetTickCount64();
             std::cout << "[input-wire] messages=" << inputMessages
                       << " samples=" << inputSamples
                       << " avg=" << (double(inputSamples) / inputMessages)

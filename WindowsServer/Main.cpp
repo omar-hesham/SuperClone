@@ -24,7 +24,14 @@ static std::atomic<bool> g_Running = true;
 static UINT VideoBitrateFor(UINT w, UINT h) {
     const double pixels = double(w) * double(h);
     const double perPixel = 15'000'000.0 / (1920.0 * 1080.0);
-    const double scaled = pixels * perPixel;
+    double scaled = pixels * perPixel;
+    // SUPERCLONE_BITRATE (Mbit/s) exists to answer one question: does the video
+    // downlink starve the pen uplink? adb multiplexes both over one USB pipe.
+    char buf[16] = {}; size_t n = 0;
+    if (getenv_s(&n, buf, sizeof(buf), "SUPERCLONE_BITRATE") == 0 && n > 1) {
+        const double mbit = atof(buf);
+        if (mbit > 0.0) return UINT(mbit * 1'000'000.0);
+    }
     return UINT(std::min(40'000'000.0, std::max(10'000'000.0, scaled)));
 }
 
