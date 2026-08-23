@@ -6,6 +6,7 @@
 #include <cstring>
 #include <algorithm>
 #include "CaptureManager.h"
+#include "CompositionPin.h"
 #include "Encoder.h"
 #include "Protocol.h"
 #include "InputInjector.h"
@@ -115,6 +116,7 @@ int main(int argc, char* argv[]) {
     // Capture/encoder come FIRST so the handshake advertises the true stream
     // dimensions - the client letterboxes and maps touch from these.
     CaptureManager captureMgr;
+    CompositionPin compositionPin;   // keeps DWM composing the captured output
     Encoder encoder;
     bool capturePipeline = false;
     if (!testPattern) {
@@ -153,6 +155,13 @@ int main(int argc, char* argv[]) {
             if (captureMgr.Initialize(displayIndex)) break;
             if (std::chrono::steady_clock::now() >= autoVirtualDeadline) break;
             std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+
+        // Must be up before the first AcquireNextFrame: without it a flip-mode
+        // app on this output makes duplication go permanently blind.
+        if (captureMgr.Width() > 0) {
+            compositionPin.PinTo(captureMgr.OriginX(), captureMgr.OriginY(),
+                                 captureMgr.Width(), captureMgr.Height());
         }
 
         // H.264 wants even dimensions; round to a multiple of 16 so the
@@ -308,6 +317,8 @@ int main(int argc, char* argv[]) {
                         injectHeight = captureMgr.Height();
                         injectOriginX = captureMgr.OriginX();
                         injectOriginY = captureMgr.OriginY();
+                        compositionPin.PinTo(captureMgr.OriginX(), captureMgr.OriginY(),
+                                             captureMgr.Width(), captureMgr.Height());
                         connectionMgr.UpdateStreamSize(uint16_t(captureMgr.Width()),
                                                        uint16_t(captureMgr.Height()));
                         connectionMgr.RequestKeyframe();
