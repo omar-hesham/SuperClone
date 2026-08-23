@@ -38,10 +38,63 @@ const wchar_t* const kVirtualAdapterMarkers[] = {
     L"mirroring",     // legacy Miracast/remote mirrors
 };
 
+// An IddCx display is presented THROUGH the render adapter, so DXGI reports it
+// on "Intel(R) HD Graphics 530" exactly like a physical monitor - no adapter
+// name can identify it. Windows does record the OUTPUT TECHNOLOGY per target,
+// and indirect displays are flagged there, which is the definitive signal.
+bool OutputIsVirtualMonitor(const wchar_t* gdiDeviceName) {
+    if (!gdiDeviceName) return false;
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                           &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return false;
+
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) continue;
+        if (wcscmp(src.viewGdiDeviceName, gdiDeviceName) != 0) continue;
+
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tgt{};
+        tgt.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tgt.header.size = sizeof(tgt);
+        tgt.header.adapterId = paths[i].targetInfo.adapterId;
+        tgt.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tgt.header) != ERROR_SUCCESS) continue;
+
+        switch (tgt.outputTechnology) {
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED:
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL:
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL:
+            return true;
+        default:
+            break;
+        }
+        // Fall back to the monitor's friendly name for adapters that report a
+        // conventional technology (some third-party IddCx drivers do).
+        std::wstring name = tgt.monitorFriendlyDeviceName;
+        std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+        for (const wchar_t* marker : kVirtualAdapterMarkers) {
+            if (name.find(marker) != std::wstring::npos) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 bool AdapterIsVirtual(const wchar_t* description) {
     if (!description) return false;
     std::wstring desc = description;
     std::transform(desc.begin(), desc.end(), desc.begin(), ::towlower);
+    // Software rasterizers are not displays we want to stream.
+    if (desc.find(L"basic render") != std::wstring::npos ||
+        desc.find(L"warp") != std::wstring::npos) return false;
     for (const wchar_t* marker : kVirtualAdapterMarkers) {
         if (desc.find(marker) != std::wstring::npos) return true;
     }
@@ -60,8 +113,11 @@ int CaptureManager::FindVirtualDisplayIndex(std::wstring* adapterNameOut) {
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
         DXGI_ADAPTER_DESC1 ad{};
         adapter->GetDesc1(&ad);
-        const bool virtualAdapter = !(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-                                    AdapterIsVirtual(ad.Description);
+        // Do NOT exclude DXGI_ADAPTER_FLAG_SOFTWARE here: indirect-display
+        // adapters (ours included) are commonly reported as software, and
+        // filtering on it rejected the very display we were looking for.
+        // AdapterIsVirtual already refuses the WARP/Basic Render fallbacks.
+        const bool virtualAdapter = AdapterIsVirtual(ad.Description);
         IDXGIOutput* output = nullptr;
         for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
             DXGI_OUTPUT_DESC desc{};
@@ -70,7 +126,7 @@ int CaptureManager::FindVirtualDisplayIndex(std::wstring* adapterNameOut) {
             if (!desc.AttachedToDesktop) continue;
             if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
             seenNames.emplace_back(desc.DeviceName);
-            if (virtualAdapter && result < 0) {
+            if ((virtualAdapter || OutputIsVirtualMonitor(desc.DeviceName)) && result < 0) {
                 result = int(seenNames.size()) - 1;
                 if (adapterNameOut) *adapterNameOut = ad.Description;
             }
@@ -117,7 +173,6 @@ void CaptureManager::ListOutputs() {
     for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
         DXGI_ADAPTER_DESC1 ad{};
         const bool virtualAdapter = SUCCEEDED(adapter->GetDesc1(&ad)) &&
-                                    !(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
                                     AdapterIsVirtual(ad.Description);
         IDXGIOutput* output = nullptr;
         for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
@@ -131,10 +186,14 @@ void CaptureManager::ListOutputs() {
             const RECT& r = desc.DesktopCoordinates;
             char name[64]{};
             WideCharToMultiByte(CP_UTF8, 0, desc.DeviceName, -1, name, sizeof(name) - 1, nullptr, nullptr);
+            char adapterName[128]{};
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, adapterName, sizeof(adapterName) - 1, nullptr, nullptr);
             std::cout << "  [display " << (seenNames.size() - 1) << "] " << name << "  "
                       << (r.right - r.left) << "x" << (r.bottom - r.top)
                       << " at (" << r.left << "," << r.top << ")"
-                      << (virtualAdapter ? "  <== virtual display" : "") << std::endl;
+                      << "  on \"" << adapterName << "\""
+                      << ((virtualAdapter || OutputIsVirtualMonitor(desc.DeviceName))
+                          ? "  <== virtual display" : "") << std::endl;
         }
         adapter->Release();
     }
