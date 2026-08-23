@@ -399,7 +399,13 @@ int main(int argc, char* argv[]) {
                     if (accepted) {
                         pendingDirty = false;
                         lastEncode = encodeFinished; // only once the frame really entered the encoder
-                        nextEncodeDue = encodeFinished + frameInterval;
+                        // Fixed cadence, not "one interval after we happened to
+                        // finish": the old form added the encode time to every
+                        // period, which capped a 60fps source at ~50fps once
+                        // encoding cost 2ms. Skip forward if we fell behind so
+                        // the schedule never accumulates debt.
+                        nextEncodeDue += frameInterval;
+                        if (nextEncodeDue < encodeFinished) nextEncodeDue = encodeFinished + frameInterval;
                         if (keepalive) ++statKeepalives;
                         if (!encoded.empty()) {
                             const auto sendStarted = std::chrono::steady_clock::now();

@@ -5,6 +5,7 @@
 #include <mfidl.h>
 #include <mferror.h>
 #include <vector>
+#include <mutex>
 #include <deque>
 #include <utility>
 #include <cstdint>
@@ -46,11 +47,25 @@ private:
     // is consumed), NeedInput events become credits. Returns when an input
     // credit exists (if waitForInputCredit) or the timeout expires.
     void PumpEvents(DWORD timeoutMs, bool waitForInputCredit);
+    void OnAsyncEvent(DWORD type);      // called from an MF worker thread
+    bool BeginEventListen();
     void HandleOutputEvent();
     void CacheSequenceHeader();
 
     IMFTransform* m_pEncoder = nullptr;
     IMFMediaEventGenerator* m_pEventGen = nullptr;
+    struct ICodecAPI* m_CodecApi = nullptr;   // cached; re-querying per keyframe was waste
+
+    // Event delivery. The MFT signals asynchronously, so waiting used to mean
+    // GetEvent(NO_WAIT) + Sleep(1) in a loop - and Sleep(1) really sleeps 1-2ms,
+    // burning that much off every frame even when the event lands immediately.
+    // Now an async callback pushes event types here and sets m_EventSignal, so
+    // the pump blocks in the kernel and wakes the moment the encoder speaks.
+    class EventCallback;
+    EventCallback* m_EventCallback = nullptr;
+    HANDLE m_EventSignal = nullptr;
+    std::mutex m_EventMutex;
+    std::vector<DWORD> m_EventQueue;
     IMFDXGIDeviceManager* m_pDeviceManager = nullptr;
     UINT m_ResetToken = 0;
 

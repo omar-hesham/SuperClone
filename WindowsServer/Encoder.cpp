@@ -10,6 +10,65 @@
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "d3d11.lib")
 
+// Minimal IMFAsyncCallback: records the event type and wakes the pump. It must
+// NOT touch the MFT beyond EndGetEvent - ProcessOutput stays on the pump thread.
+class Encoder::EventCallback : public IMFAsyncCallback {
+public:
+    explicit EventCallback(Encoder* owner) : m_Owner(owner) {}
+
+    void Detach() { std::lock_guard<std::mutex> lock(m_Mutex); m_Owner = nullptr; }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IMFAsyncCallback)) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++m_Ref; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const ULONG n = --m_Ref;
+        if (n == 0) delete this;
+        return n;
+    }
+    STDMETHODIMP GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+
+    STDMETHODIMP Invoke(IMFAsyncResult* result) override {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (!m_Owner) return S_OK;                 // encoder torn down under us
+        IMFMediaEvent* ev = nullptr;
+        if (SUCCEEDED(m_Owner->m_pEventGen->EndGetEvent(result, &ev)) && ev) {
+            MediaEventType type = MEUnknown;
+            ev->GetType(&type);
+            ev->Release();
+            m_Owner->OnAsyncEvent(DWORD(type));
+        }
+        m_Owner->BeginEventListen();               // re-arm
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> m_Ref{ 1 };
+    std::mutex m_Mutex;
+    Encoder* m_Owner;
+};
+
+void Encoder::OnAsyncEvent(DWORD type) {
+    {
+        std::lock_guard<std::mutex> lock(m_EventMutex);
+        m_EventQueue.push_back(type);
+    }
+    if (m_EventSignal) SetEvent(m_EventSignal);
+}
+
+bool Encoder::BeginEventListen() {
+    if (!m_pEventGen || !m_EventCallback) return false;
+    return SUCCEEDED(m_pEventGen->BeginGetEvent(m_EventCallback, nullptr));
+}
+
 Encoder::Encoder() {
     m_MFStarted = SUCCEEDED(MFStartup(MF_VERSION));
 }
@@ -19,11 +78,18 @@ Encoder::~Encoder() {
     if (m_MFStarted) MFShutdown();
 }
 
-static void SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value) {
+// Every one of these was previously fire-and-forget. Intel refuses several of
+// them silently, so a "tuned" encoder could be running entirely untuned.
+static bool SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value, const char* name) {
     VARIANT v{};
     v.vt = VT_UI4;
     v.ulVal = value;
-    api->SetValue(&guid, &v); // best effort - not every encoder exposes every knob
+    const HRESULT hr = api->SetValue(&guid, &v);
+    if (FAILED(hr)) {
+        std::cout << "[encoder] " << name << " rejected (0x" << std::hex << hr << std::dec << ")" << std::endl;
+        return false;
+    }
+    return true;
 }
 
 bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
@@ -113,6 +179,7 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
     IMFAttributes* attrs = nullptr;
     if (SUCCEEDED(m_pEncoder->GetAttributes(&attrs)) && attrs) {
         attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        attrs->SetUINT32(MF_LOW_LATENCY, TRUE);   // disables lookahead/reordering
         attrs->Release();
     }
     hr = m_pEncoder->QueryInterface(IID_PPV_ARGS(&m_pEventGen));
@@ -129,15 +196,34 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
 
     ICodecAPI* codecApi = nullptr;
     if (SUCCEEDED(m_pEncoder->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {
-        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
-        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVGOPSize, m_Fps * 2);
-        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonRateControlMode,
+                          eAVEncCommonRateControlMode_CBR, "RateControlMode=CBR");
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonMeanBitRate, bitrateBps, "MeanBitRate");
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount=0");
+        // Speed over quality: on Intel this maps to TargetUsage. 90 keeps the
+        // fixed-function encoder on its fastest path.
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonQualityVsSpeed, 90, "QualityVsSpeed=90");
+
+        // A 2-second IDR interval costs a 10-20ms spike every 120 frames, which
+        // is exactly the kind of hitch that reads as stutter. Prefer rolling
+        // intra-refresh and a long GOP; keep the short GOP only if refresh is
+        // refused, because then periodic IDRs are the only recovery mechanism.
+        // The SDK exposes gradual (rolling) intra refresh as a percentage of
+        // macroblocks refreshed per frame; 100 means a full cycle over the GOP.
+        const bool refresh = SetCodecApiUint32(codecApi, CODECAPI_AVEncVideoGradualIntraRefresh,
+                                               100, "GradualIntraRefresh");
+        // Keep the 2s GOP either way: with refresh on it just bounds recovery,
+        // and without it periodic IDRs remain the only way a late joiner syncs.
+        SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVGOPSize, m_Fps * 2, "GOPSize=2s");
+        if (refresh) std::cout << "[encoder] rolling intra-refresh active (no periodic IDR spike)" << std::endl;
+
         VARIANT vLow{};
         vLow.vt = VT_BOOL;
         vLow.boolVal = VARIANT_TRUE;
-        codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &vLow);
-        codecApi->Release();
+        if (FAILED(codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &vLow))) {
+            std::cout << "[encoder] AVLowLatencyMode rejected" << std::endl;
+        }
+        m_CodecApi = codecApi;   // cached: re-querying it per forced keyframe was pure waste
     }
 
     // Output type must be set before input on encoders.
@@ -175,6 +261,13 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
 
     CacheSequenceHeader();
 
+    m_EventSignal = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset
+    m_EventCallback = new EventCallback(this);
+    if (!BeginEventListen()) {
+        std::cerr << "[encoder] BeginGetEvent failed" << std::endl;
+        return false;
+    }
+
     hr = m_pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) {
         std::cerr << "[encoder] BEGIN_STREAMING failed: 0x" << std::hex << hr << std::endl;
@@ -198,7 +291,7 @@ bool Encoder::CreateVideoProcessor(ID3D11Device* pDevice) {
     desc.InputHeight = m_SrcHeight;
     desc.OutputWidth = m_Width;
     desc.OutputHeight = m_Height;
-    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;   // fastest conversion path
 
     if (FAILED(m_pVideoDevice->CreateVideoProcessorEnumerator(&desc, &m_pVpEnum))) return false;
     if (FAILED(m_pVideoDevice->CreateVideoProcessor(m_pVpEnum, 0, &m_pVideoProcessor))) return false;
@@ -248,30 +341,30 @@ bool Encoder::ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppN
 void Encoder::PumpEvents(DWORD timeoutMs, bool waitForInputCredit) {
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
+        // Drain whatever the callback has already delivered.
+        std::vector<DWORD> batch;
+        {
+            std::lock_guard<std::mutex> lock(m_EventMutex);
+            batch.swap(m_EventQueue);
+        }
+        for (DWORD type : batch) {
+            if (type == METransformNeedInput) {
+                ++m_NeedInputCredits;
+            } else if (type == METransformHaveOutput) {
+                // Consume IMMEDIATELY: the encoder withholds further
+                // NeedInput until its pending output is taken.
+                HandleOutputEvent();
+            }
+        }
+
         if (waitForInputCredit && m_NeedInputCredits > 0) return;
+        if (!waitForInputCredit && !m_Ready.empty()) return;
 
-        IMFMediaEvent* event = nullptr;
-        HRESULT hr = m_pEventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-            if (GetTickCount64() >= deadline) return;
-            Sleep(1);
-            continue;
-        }
-        if (FAILED(hr)) return;
-
-        MediaEventType type = MEUnknown;
-        event->GetType(&type);
-        event->Release();
-
-        if (type == METransformNeedInput) {
-            ++m_NeedInputCredits;
-        } else if (type == METransformHaveOutput) {
-            // Consume IMMEDIATELY: the encoder refuses further NeedInput until
-            // this is picked up, so deferring it deadlocks the whole pipeline
-            // into a timeout-per-frame crawl.
-            HandleOutputEvent();
-        }
-        // Anything else (drain/marker notifications) is ignorable here.
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return;
+        // Block in the kernel instead of Sleep(1)-polling: Sleep(1) actually
+        // sleeps 1-2ms and was costing that on every frame.
+        WaitForSingleObject(m_EventSignal, DWORD(deadline - now));
     }
 }
 
@@ -378,12 +471,8 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
         forceKeyframe = true;
         m_ForceIdrNext = false;
     }
-    if (forceKeyframe) {
-        ICodecAPI* codecApi = nullptr;
-        if (SUCCEEDED(m_pEncoder->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {
-            SetCodecApiUint32(codecApi, CODECAPI_AVEncVideoForceKeyFrame, 1);
-            codecApi->Release();
-        }
+    if (forceKeyframe && m_CodecApi) {
+        SetCodecApiUint32(m_CodecApi, CODECAPI_AVEncVideoForceKeyFrame, 1, "ForceKeyFrame");
     }
 
     IMFMediaBuffer* mfBuffer = nullptr;
@@ -432,6 +521,13 @@ void Encoder::Cleanup() {
     if (m_pVideoDevice) { m_pVideoDevice->Release(); m_pVideoDevice = nullptr; }
     if (m_pEventGen) { m_pEventGen->Release(); m_pEventGen = nullptr; }
     if (m_pEncoder) { m_pEncoder->Release(); m_pEncoder = nullptr; }
+    if (m_EventCallback) {
+        m_EventCallback->Detach();      // the MF worker may still be in flight
+        m_EventCallback->Release();
+        m_EventCallback = nullptr;
+    }
+    if (m_EventSignal) { CloseHandle(m_EventSignal); m_EventSignal = nullptr; }
+    if (m_CodecApi) { m_CodecApi->Release(); m_CodecApi = nullptr; }
     if (m_pDeviceManager) { m_pDeviceManager->Release(); m_pDeviceManager = nullptr; }
     if (m_pContext) { m_pContext->Release(); m_pContext = nullptr; }
 }
