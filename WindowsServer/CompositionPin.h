@@ -30,5 +30,5 @@ private:
 
     std::thread m_Thread;
     std::atomic<HWND> m_Hwnd{ nullptr };
-    DWORD m_ThreadId = 0;
+    std::atomic<bool> m_Stop{ false };
 };

@@ -3,22 +3,16 @@
 namespace {
 constexpr int kPinSize = 8;          // small enough to hide in a corner
 constexpr BYTE kPinAlpha = 1;        // composited by DWM, invisible to Omar
-constexpr UINT kNudgeTimer = 1;
-constexpr UINT kNudgeMs = 16;        // ~60Hz: matches what actually worked
+// 8ms = 125Hz. NOT 16ms: the nudge rate is a hard ceiling on the whole system,
+// because DWM only composes the output when something on it changes and this pin
+// is that something. WM_TIMER at 16ms actually delivered ~38Hz once Windows
+// coalesced it, and capture measured exactly 38/s to match. Nudging at twice the
+// display rate off a high-resolution waitable timer removes us as the limiter.
+constexpr LONGLONG kNudgeIntervalNs100 = -80'000;   // 8ms, relative
 const wchar_t kClassName[] = L"SuperCloneCompositionPin";
 
 LRESULT CALLBACK PinProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    if (msg == WM_TIMER && wp == kNudgeTimer) {
-        // Presence alone was NOT enough - measured: a static pin left capture
-        // at 0/s. DWM only keeps composing while something on the output
-        // actually changes, so flip the alpha by one step every frame. The two
-        // values are both invisible; the change is the point.
-        static BYTE alpha = kPinAlpha;
-        alpha = (alpha == kPinAlpha) ? BYTE(kPinAlpha + 1) : kPinAlpha;
-        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-        return 0;
-    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 } // namespace
@@ -43,8 +37,6 @@ void CompositionPin::PinTo(LONG originX, LONG originY, UINT width, UINT height) 
 }
 
 void CompositionPin::ThreadMain(LONG x, LONG y) {
-    m_ThreadId = GetCurrentThreadId();
-
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = PinProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -62,19 +54,37 @@ void CompositionPin::ThreadMain(LONG x, LONG y) {
 
     SetLayeredWindowAttributes(hwnd, 0, kPinAlpha, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetTimer(hwnd, kNudgeTimer, kNudgeMs, nullptr);
     m_Hwnd.store(hwnd);
 
+    // Presence alone is NOT enough - measured: a static pin left capture at 0/s.
+    // DWM keeps composing only while something on the output actually changes,
+    // so flip the alpha by one imperceptible step on a precise cadence. Both
+    // values are invisible; the change is the entire point.
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due; due.QuadPart = kNudgeIntervalNs100;
+    if (timer) SetWaitableTimer(timer, &due, 8 /*ms period*/, nullptr, nullptr, FALSE);
+
+    BYTE alpha = kPinAlpha;
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    while (!m_Stop.load()) {
+        if (timer) WaitForSingleObject(timer, 50);
+        else Sleep(8);
+        alpha = (alpha == kPinAlpha) ? BYTE(kPinAlpha + 1) : kPinAlpha;
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { m_Stop.store(true); break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
+    if (timer) { CancelWaitableTimer(timer); CloseHandle(timer); }
+    DestroyWindow(hwnd);
     m_Hwnd.store(nullptr);
 }
 
 void CompositionPin::Stop() {
-    if (HWND hwnd = m_Hwnd.load()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    else if (m_ThreadId) PostThreadMessageW(m_ThreadId, WM_QUIT, 0, 0);
+    m_Stop.store(true);
     if (m_Thread.joinable()) m_Thread.join();
 }

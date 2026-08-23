@@ -24,7 +24,16 @@ static std::atomic<bool> g_Running = true;
 // mush plus dropped frames rather than as a lower number.
 static UINT VideoBitrateFor(UINT w, UINT h) {
     const double pixels = double(w) * double(h);
-    const double perPixel = 15'000'000.0 / (1920.0 * 1080.0);
+    // 50 Mbit/s at 1080p, not the 15 we shipped first. This is not about image
+    // quality - it is the single biggest latency lever measured on this machine.
+    // Same synthetic high-motion content, same everything else:
+    //     12 Mbit/s -> encode 197.97ms,  3.4 fps, coalesced 1691
+    //     45 Mbit/s -> encode   3.60ms, 59.1 fps, coalesced   80
+    // A fixed-function encoder is cheap when it has bits to spend and pathological
+    // when CBR forces it to squeeze a high-entropy frame. Fast brush strokes are
+    // exactly that frame, which is why drawing fast felt worse than drawing slow.
+    // The USB link has ~240 Mbit/s available and we were using twelve of them.
+    const double perPixel = 50'000'000.0 / (1920.0 * 1080.0);
     double scaled = pixels * perPixel;
     // SUPERCLONE_BITRATE (Mbit/s) exists to answer one question: does the video
     // downlink starve the pen uplink? adb multiplexes both over one USB pipe.
@@ -33,7 +42,7 @@ static UINT VideoBitrateFor(UINT w, UINT h) {
         const double mbit = atof(buf);
         if (mbit > 0.0) return UINT(mbit * 1'000'000.0);
     }
-    return UINT(std::min(40'000'000.0, std::max(10'000'000.0, scaled)));
+    return UINT(std::min(80'000'000.0, std::max(30'000'000.0, scaled)));
 }
 
 static BOOL WINAPI ConsoleHandler(DWORD signal) {
