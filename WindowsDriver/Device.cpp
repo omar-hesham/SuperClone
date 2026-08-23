@@ -26,29 +26,41 @@ namespace
             static_cast<UINT64>(height);
     }
 
-    IDDCX_MONITOR_MODE CreateMonitorMode()
+    // Offering only the native mode forced every session through 3.9M pixels,
+    // which the Skylake iGPU encodes at roughly half the rate of 1080p. The
+    // lower entries let the panel trade sharpness for smoothness from Windows
+    // Display settings without touching the app; index 0 stays native.
+    struct PanelMode { DWORD width; DWORD height; DWORD hz; };
+    constexpr PanelMode kModes[] = {
+        { ScreenClone::MonitorWidth, ScreenClone::MonitorHeight, ScreenClone::MonitorRefreshRate },
+        { 1920, 1250, ScreenClone::MonitorRefreshRate },   // same 1.535:1 shape, 40% fewer pixels
+        { 1640, 1068, ScreenClone::MonitorRefreshRate },   // smoothest, still native aspect
+    };
+    constexpr size_t kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+
+    IDDCX_MONITOR_MODE CreateMonitorMode(size_t index)
     {
         IDDCX_MONITOR_MODE mode{};
         mode.Size = sizeof(mode);
         mode.Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
         FillSignalInfo(
             mode.MonitorVideoSignalInfo,
-            ScreenClone::MonitorWidth,
-            ScreenClone::MonitorHeight,
-            ScreenClone::MonitorRefreshRate,
+            kModes[index].width,
+            kModes[index].height,
+            kModes[index].hz,
             true);
         return mode;
     }
 
-    IDDCX_TARGET_MODE CreateTargetMode()
+    IDDCX_TARGET_MODE CreateTargetMode(size_t index)
     {
         IDDCX_TARGET_MODE mode{};
         mode.Size = sizeof(mode);
         FillSignalInfo(
             mode.TargetVideoSignalInfo.targetVideoSignalInfo,
-            ScreenClone::MonitorWidth,
-            ScreenClone::MonitorHeight,
-            ScreenClone::MonitorRefreshRate,
+            kModes[index].width,
+            kModes[index].height,
+            kModes[index].hz,
             false);
         return mode;
     }
@@ -202,18 +214,21 @@ NTSTATUS ScreenCloneMonitorGetDefaultModes(
 {
     UNREFERENCED_PARAMETER(monitor);
 
-    outArgs->DefaultMonitorModeBufferOutputCount = 1;
+    outArgs->DefaultMonitorModeBufferOutputCount = UINT(kModeCount);
     if (inArgs->DefaultMonitorModeBufferInputCount == 0)
     {
         return STATUS_SUCCESS;
     }
-    if (inArgs->DefaultMonitorModeBufferInputCount < 1)
+    if (inArgs->DefaultMonitorModeBufferInputCount < kModeCount)
     {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    inArgs->pDefaultMonitorModes[0] = CreateMonitorMode();
-    outArgs->PreferredMonitorModeIdx = 0;
+    for (size_t i = 0; i < kModeCount; ++i)
+    {
+        inArgs->pDefaultMonitorModes[i] = CreateMonitorMode(i);
+    }
+    outArgs->PreferredMonitorModeIdx = 0;   // native is the default
     return STATUS_SUCCESS;
 }
 
@@ -225,17 +240,20 @@ NTSTATUS ScreenCloneMonitorQueryTargetModes(
 {
     UNREFERENCED_PARAMETER(monitor);
 
-    outArgs->TargetModeBufferOutputCount = 1;
+    outArgs->TargetModeBufferOutputCount = UINT(kModeCount);
     if (inArgs->TargetModeBufferInputCount == 0)
     {
         return STATUS_SUCCESS;
     }
-    if (inArgs->TargetModeBufferInputCount < 1)
+    if (inArgs->TargetModeBufferInputCount < kModeCount)
     {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    inArgs->pTargetModes[0] = CreateTargetMode();
+    for (size_t i = 0; i < kModeCount; ++i)
+    {
+        inArgs->pTargetModes[i] = CreateTargetMode(i);
+    }
     return STATUS_SUCCESS;
 }
 
