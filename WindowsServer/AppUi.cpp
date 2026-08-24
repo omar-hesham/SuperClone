@@ -1,5 +1,6 @@
 #include "AppUi.h"
 #include "StatusBoard.h"
+#include "CaptureManager.h"
 
 #include <shellapi.h>
 #include <string>
@@ -23,6 +24,12 @@ constexpr UINT kTimerId = 1;
 
 constexpr int kIdPause = 101;
 constexpr int kIdHide = 102;
+constexpr int kIdModeDraw = 110;
+constexpr int kIdModeView = 111;
+constexpr int kIdQSharp = 120;
+constexpr int kIdQBalanced = 121;
+constexpr int kIdQSmooth = 122;
+constexpr int kIdDisplay = 130;
 constexpr int kMenuShow = 201;
 constexpr int kMenuPause = 202;
 constexpr int kMenuQuit = 203;
@@ -30,6 +37,7 @@ constexpr int kMenuQuit = 203;
 HFONT g_Font = nullptr;
 HFONT g_FontBig = nullptr;
 HWND  g_Pause = nullptr;
+HWND  g_Display = nullptr;
 NOTIFYICONDATAW g_Tray{};
 
 std::wstring Widen(const std::string& s) {
@@ -124,11 +132,16 @@ void DrawStatus(HWND hwnd, HDC dc) {
     }
     line(L"Live", buf);
 
+    SetTextColor(dc, RGB(120, 128, 140));
+    TextOutW(dc, 24, 190, L"MODE", 4);
+    TextOutW(dc, 24, 244, L"QUALITY", 7);
+    TextOutW(dc, 24, 298, L"WHAT THE TABLET SHOWS", 21);
+
     const std::string note = s.GetText(&s.note);
     if (!note.empty()) {
         SetTextColor(dc, RGB(150, 158, 172));
         const std::wstring w = Widen(note);
-        TextOutW(dc, 24, y + 10, w.c_str(), int(w.size()));
+        TextOutW(dc, 24, 416, w.c_str(), int(w.size()));
     }
 }
 
@@ -139,14 +152,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                              0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         g_FontBig = CreateFontW(-26, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
                                 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_Pause = CreateWindowW(L"BUTTON", L"Pause streaming",
-                                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                24, 232, 160, 32, hwnd, HMENU(kIdPause), nullptr, nullptr);
-        HWND hide = CreateWindowW(L"BUTTON", L"Hide to tray",
-                                  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                  196, 232, 130, 32, hwnd, HMENU(kIdHide), nullptr, nullptr);
-        SendMessageW(g_Pause, WM_SETFONT, WPARAM(g_Font), TRUE);
-        SendMessageW(hide, WM_SETFONT, WPARAM(g_Font), TRUE);
+        auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
+                      int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowW(cls, text, WS_CHILD | WS_VISIBLE | style,
+                                   x, y, w, h, hwnd, HMENU(intptr_t(id)), nullptr, nullptr);
+            SendMessageW(c, WM_SETFONT, WPARAM(g_Font), TRUE);
+            return c;
+        };
+
+        // Mode first, because it is the one that changes how the thing FEELS.
+        // WS_GROUP starts each radio set; without it all six behave as one.
+        HWND draw = mk(L"BUTTON", L"Drawing", BS_AUTORADIOBUTTON | WS_GROUP,
+                       24, 214, 100, 24, kIdModeDraw);
+        mk(L"BUTTON", L"Viewing", BS_AUTORADIOBUTTON, 132, 214, 100, 24, kIdModeView);
+
+        HWND sharp = mk(L"BUTTON", L"Sharp", BS_AUTORADIOBUTTON | WS_GROUP,
+                        24, 268, 84, 24, kIdQSharp);
+        mk(L"BUTTON", L"Balanced", BS_AUTORADIOBUTTON, 112, 268, 100, 24, kIdQBalanced);
+        mk(L"BUTTON", L"Smooth", BS_AUTORADIOBUTTON, 216, 268, 90, 24, kIdQSmooth);
+
+        g_Display = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
+                       24, 322, 400, 200, kIdDisplay);
+        // Extend versus clone is the same mechanism underneath - which output we
+        // capture - but nobody thinks of it that way, so label it the way Windows
+        // does. Item 0 is the virtual display we create; the rest are real
+        // monitors, and streaming one of those IS mirroring it.
+        SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Extend  -  new third display"));
+        for (const std::string& d : CaptureManager::DescribeOutputs()) {
+            SendMessageW(g_Display, CB_ADDSTRING, 0,
+                         LPARAM((L"Clone  -  " + Widen(d)).c_str()));
+        }
+        SendMessageW(g_Display, CB_SETCURSEL, 0, 0);
+
+        SendMessageW(draw, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(sharp, BM_SETCHECK, BST_CHECKED, 0);
+
+        g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
+                     24, 372, 160, 32, kIdPause);
+        mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 372, 130, 32, kIdHide);
         AddTray(hwnd);
         SetTimer(hwnd, kTimerId, 500, nullptr);
         return 0;
@@ -158,6 +201,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Status().pauseRequested.store(now);
             SetWindowTextW(g_Pause, now ? L"Resume streaming" : L"Pause streaming");
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (id == kIdModeDraw || id == kIdModeView) {
+            Status().mode.store(id == kIdModeView ? 1 : 0);
+            Status().applyRequested.store(true);
+        } else if (id == kIdQSharp || id == kIdQBalanced || id == kIdQSmooth) {
+            Status().quality.store(id == kIdQSharp ? 0 : (id == kIdQBalanced ? 1 : 2));
+            Status().applyRequested.store(true);
+        } else if (id == kIdDisplay && HIWORD(wp) == CBN_SELCHANGE) {
+            // Item 0 is "automatic"; the rest line up with the indices
+            // DescribeOutputs and --display N both use.
+            const LRESULT sel = SendMessageW(g_Display, CB_GETCURSEL, 0, 0);
+            Status().displayChoice.store(sel <= 0 ? -1 : int(sel) - 1);
+            Status().applyRequested.store(true);
         } else if (id == kIdHide) {
             ShowWindow(hwnd, SW_HIDE);
         } else if (id == kMenuShow) {
@@ -192,6 +247,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DrawStatus(hwnd, dc);
         EndPaint(hwnd, &ps);
         return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        // Radio buttons draw their own label background. Left alone they come
+        // out light grey on a dark window.
+        static HBRUSH bg = CreateSolidBrush(RGB(24, 26, 30));
+        SetBkColor(HDC(wp), RGB(24, 26, 30));
+        SetTextColor(HDC(wp), RGB(225, 230, 238));
+        return LRESULT(bg);
     }
     case WM_ERASEBKGND:
         return 1;   // painted in WM_PAINT; erasing here just flickers
@@ -234,7 +298,7 @@ void AppUi::ThreadMain() {
     HWND hwnd = CreateWindowExW(
         0, kClass, L"SuperClone",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 460, 340,
+        CW_USEDEFAULT, CW_USEDEFAULT, 470, 490,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) { m_Stop.store(true); return; }
 

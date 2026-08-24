@@ -35,7 +35,11 @@ static UINT VideoBitrateFor(UINT w, UINT h) {
     // when CBR forces it to squeeze a high-entropy frame. Fast brush strokes are
     // exactly that frame, which is why drawing fast felt worse than drawing slow.
     // The USB link has ~240 Mbit/s available and we were using twelve of them.
-    const double perPixel = 50'000'000.0 / (1920.0 * 1080.0);
+    // Drawing wants headroom: measured, a starved rate controller turns a fast
+    // brush stroke into a 197ms frame. Viewing does not need that, and a lower
+    // ceiling is kinder to a busy network.
+    const double perPixel = (Status().mode.load() == 1 ? 22'000'000.0 : 50'000'000.0)
+                            / (1920.0 * 1080.0);
     double scaled = pixels * perPixel;
     // SUPERCLONE_BITRATE (Mbit/s) exists to answer one question: does the video
     // downlink starve the pen uplink? adb multiplexes both over one USB pipe.
@@ -44,7 +48,8 @@ static UINT VideoBitrateFor(UINT w, UINT h) {
         const double mbit = atof(buf);
         if (mbit > 0.0) return UINT(mbit * 1'000'000.0);
     }
-    return UINT(std::min(80'000'000.0, std::max(30'000'000.0, scaled)));
+    const double floorBps = Status().mode.load() == 1 ? 12'000'000.0 : 30'000'000.0;
+    return UINT(std::min(80'000'000.0, std::max(floorBps, scaled)));
 }
 
 static BOOL WINAPI ConsoleHandler(DWORD signal) {
@@ -340,17 +345,42 @@ int main(int argc, char* argv[]) {
         // If the captured monitor vanishes (virtual adapter torn down, tablet
         // unplug, topology change) we tear the pipeline down gracefully and
         // poll for it to come back instead of dying.
-        if (!testPattern && capturePipeline && captureMgr.OutputLost()) {
+        // A settings change rebuilds the encoder, which is exactly what the
+        // hot-plug path already does well. Rather than write a second teardown,
+        // ask for the same one and let the re-acquire pass pick up the new values.
+        bool settingsChanged = false;
+        if (Status().applyRequested.exchange(false)) {
+            switch (Status().quality.load()) {
+            case 1:  encodeScale = 0.75; break;
+            case 2:  encodeScale = 0.60; break;
+            default: encodeScale = 1.00; break;
+            }
+            const int want = Status().displayChoice.load();
+            if (want >= 0) { displayIndex = UINT(want); displayAutoVirtual = false; }
+            else           { displayAutoVirtual = true; }
+            settingsChanged = capturePipeline;
+            std::cout << "[settings] applying: quality=" << Status().quality.load()
+                      << " mode=" << Status().mode.load()
+                      << " display=" << want << std::endl;
+        }
+
+        if (!testPattern && capturePipeline && (settingsChanged || captureMgr.OutputLost())) {
             char devName[64]{};
             WideCharToMultiByte(CP_UTF8, 0, captureMgr.DeviceName().c_str(), -1,
                                 devName, sizeof(devName) - 1, nullptr, nullptr);
-            std::cout << "[extend] captured display " << devName
-                      << " disappeared - waiting for it to return" << std::endl;
+            std::cout << (settingsChanged ? "[settings] rebuilding pipeline for "
+                                          : "[extend] captured display ")
+                      << devName
+                      << (settingsChanged ? "" : " disappeared - waiting for it to return")
+                      << std::endl;
             encoder.Cleanup();
             captureMgr.Cleanup();   // keeps DeviceName() for the re-acquire pass
             capturePipeline = false;
             pendingDirty = false;
-            captureRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            // A user-driven rebuild is immediate; only a genuinely lost display
+            // earns the 2s backoff.
+            captureRetryAt = std::chrono::steady_clock::now() +
+                (settingsChanged ? std::chrono::seconds(0) : std::chrono::seconds(2));
         }
         if (!testPattern && !capturePipeline) {
             auto nowHp = std::chrono::steady_clock::now();
@@ -358,8 +388,18 @@ int main(int argc, char* argv[]) {
                 captureRetryAt = nowHp + std::chrono::seconds(2);
                 // 1) Preferred: the monitor we were capturing, by stable
                 //    device name (indices renumber on topology changes).
-                const std::wstring want = captureMgr.DeviceName();
-                bool back = !want.empty() && captureMgr.InitializeByName(want);
+                // An explicit display choice outranks the remembered name; that
+                // is the difference between recovering a lost monitor and being
+                // told to capture a different one.
+                const int chosen = Status().displayChoice.load();
+                bool back = false;
+                if (!displayAutoVirtual && chosen >= 0) {
+                    back = captureMgr.Initialize(UINT(chosen));
+                }
+                if (!back) {
+                    const std::wstring want = captureMgr.DeviceName();
+                    back = !want.empty() && captureMgr.InitializeByName(want);
+                }
                 // 2) Fallback (auto-virtual only): maybe the adapter re-created
                 //    its monitor under a new \\.\DISPLAYn name - re-scan.
                 if (!back && displayAutoVirtual) {

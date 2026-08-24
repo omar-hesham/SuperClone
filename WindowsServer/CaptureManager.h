@@ -5,6 +5,7 @@
 #include <dxgi1_2.h>
 #include <iostream>
 #include <string>
+#include <vector>
 #include "CursorCompositor.h"
 
 class CaptureManager {
@@ -36,6 +37,9 @@ public:
     // (Amyuni usbmmIdd, spacedesk, SuperDisplay, IddCx-class, ...), or -1 when
     // only physical monitors are attached. Optionally reports the adapter name.
     static int FindVirtualDisplayIndex(std::wstring* adapterNameOut = nullptr);
+    // Same enumeration and the same indices ListOutputs prints, as strings the
+    // settings UI can put in a dropdown. One source of truth for what index N is.
+    static std::vector<std::string> DescribeOutputs();
 
     // Returns the manager-owned BGRA copy of the newest desktop frame, or
     // nullptr when no new frame arrived within the wait window. The texture
