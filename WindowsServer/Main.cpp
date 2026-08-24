@@ -58,6 +58,9 @@ int main(int argc, char* argv[]) {
     bool listDisplays = false;
     bool displayAutoVirtual = false;    // --display auto-virtual
     uint16_t wifiPort = 8081;
+    // Without this the client always wins on USB and the Wi-Fi path never gets
+    // exercised - which is exactly how it stayed untested this long.
+    bool noUsb = false;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
     // Encode scale: 1.0 = pixel-exact, lower trades sharpness for a smoother
@@ -76,6 +79,7 @@ int main(int argc, char* argv[]) {
             }
         }
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--no-usb") == 0) noUsb = true;
         else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;
@@ -243,7 +247,11 @@ int main(int argc, char* argv[]) {
     }
 
     AdbTransportManager adbMgr;
-    if (adbMgr.Initialize()) {
+    if (noUsb) {
+        std::cout << "[adb] --no-usb: not installing a reverse tunnel; "
+                     "clients must reach the Wi-Fi listener" << std::endl;
+    }
+    else if (adbMgr.Initialize()) {
         std::wcout << L"[adb] using " << adbMgr.AdbPath() << std::endl;
         adbMgr.Start(8080 /*tablet-side port*/, connectionMgr.UsbPort(),
             [](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
