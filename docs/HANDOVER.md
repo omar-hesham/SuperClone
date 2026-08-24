@@ -1,6 +1,6 @@
 # SuperClone — Handover
 
-For an agent or developer picking this up cold. Written 2026-08-24 after a full
+For an agent or developer picking this up cold. Written 2026-08-24, after a full
 measurement session on the real hardware.
 
 ---
@@ -23,14 +23,19 @@ deferred (see `docs/PRODUCTION-PLAN.md`) because the budget right now is zero.
 
 ## 2. Run it
 
+**Double-click the SuperClone icon on the desktop.** That is the whole
+procedure. It launches the server, which opens its own window; no console.
+
 ```powershell
-# everything, one command - waits for the tablet, starts the server, opens the app
+# equivalent, and it also waits for the tablet and launches the client app
 powershell -ExecutionPolicy Bypass -File "SuperClone\Start SuperClone.ps1"
 ```
 
 | What | Where |
 |---|---|
 | Ready-to-run package | `SuperClone\` |
+| Desktop shortcut | `%USERPROFILE%\OneDrive\Desktop\SuperClone.lnk` — points at the exe, not the .bat, so no console flashes |
+| Saved settings | `%LOCALAPPDATA%\SuperClone\settings.ini` — deliberately outside the package, so `SuperClone\` stays deletable |
 | Server source | `WindowsServer\` (VS2022, `SuperCloneServer.sln`) |
 | Client source | `AndroidClient\` (`gradlew assembleDebug`) |
 | Driver source | `WindowsDriver\` (IddCx UMDF2, test-signed) |
@@ -42,8 +47,25 @@ Server flags: `--display N|auto-virtual`, `--list-displays`, `--list-encoders`,
 `--no-usb`, `--console`, `--test-pattern`, `--wifi-port N`.
 `SUPERCLONE_BITRATE` (Mbit/s) overrides the bitrate.
 
-The window is the default. `--console` gives the old terminal, which is what you
-want while debugging because every measurement lands there.
+### The window
+
+The window is the default; `--console` restores the terminal, which is what you
+want while measuring because every number lands there. It runs on its own thread
+with its own message loop and talks to the pipeline only through
+`StatusBoard.h` — the capture loop never blocks on the UI and does not know a
+window exists.
+
+Live options, all applied without restarting:
+
+| Control | Effect |
+|---|---|
+| Mode: Drawing / Viewing | Drives the bitrate. Drawing gives the encoder room; section 5 explains why that matters far more than it sounds. |
+| Quality: Sharp / Balanced / Smooth | Encode scale (1.0 / 0.75 / 0.60). The display stays at full resolution either way. |
+| Extend / Clone | Which output gets captured. Item 0 is the virtual display; picking a real monitor mirrors it. |
+
+Applying a change reuses the hot-plug teardown in `Main.cpp` rather than adding
+a second rebuild path. Settings persist; a command-line flag overrides the file
+for that run.
 
 ---
 
@@ -67,9 +89,11 @@ Key files, and why each exists:
 |---|---|
 | `WindowsServer/CompositionPin.cpp` | Stops Windows blinding Desktop Duplication. Read section 5. |
 | `WindowsServer/Encoder.cpp` | Async MFT with a real `IMFAsyncCallback`. Codec selectable. |
-| `WindowsServer/Main.cpp` | One 509-line function driving the whole pipeline. Settings changes reuse its hot-plug teardown. |
+| `WindowsServer/Main.cpp` | One ~530-line function driving the whole pipeline. Settings changes reuse its hot-plug teardown. |
 | `WindowsServer/StatusBoard.h` | The only channel between pipeline and UI. Pipeline never blocks on the window. |
-| `WindowsServer/AppUi.cpp` | Window and tray, on its own thread with its own message loop. |
+| `WindowsServer/AppUi.cpp` | Window and tray, own thread, own message loop. |
+| `WindowsServer/Settings.cpp` | Four values, plain key=value. Not a config system. |
+| `WindowsServer/InputInjector.cpp` | Pen injection. Read the virtual-desktop trap in section 5 before touching it. |
 | `AndroidClient/.../InkOverlay.kt` | Draws the stroke locally so the round trip is not what you feel. |
 | `AndroidClient/.../VideoDecoder.kt` | Output drains on a dedicated thread. Read section 5. |
 
@@ -110,6 +134,24 @@ content: 12 Mbit/s -> encode **197.97ms**, 3.4 fps. 45 Mbit/s -> encode
 pathological when CBR squeezes a high-entropy frame — which is exactly what a
 fast brush stroke is. Default is 50 Mbit/s at 1080p, clamped 30–80.
 
+**`InjectSyntheticPointerInput` measures from the VIRTUAL DESKTOP origin, not
+the primary monitor.** They are the same point only while every display sits at
+a non-negative coordinate, which held for this whole project until the virtual
+display was dragged LEFT of the primary. The desktop origin became (-1640, 0)
+and every injection landed 1640px away: events arrived at 240/s, coordinates
+were inside the captured display, the call returned TRUE, and nothing moved.
+Subtract `GetSystemMetrics(SM_XVIRTUALSCREEN/SM_YVIRTUALSCREEN)`. **The
+diagnostic that found it** was logging `GetCursorPos()` immediately after each
+injection: y matched exactly every time and x was out by precisely 1640, the
+virtual display's width. A number that exact is not a timing artifact. The first
+diagnosis — leaked synthetic pointer devices from repeated `taskkill /F` — was
+wrong and cost a pointless reboot.
+
+**A remembered display index can outlive the monitor it named.** The virtual
+display was `DISPLAY24` before a reboot and `DISPLAY8` after. A stale saved
+index sent the whole program into test-pattern mode; it now degrades to
+auto-virtual and says so.
+
 **The decoder must be drained on its own thread.** Draining only after
 submitting the next input left every frame sitting in the codec for the rest of
 the frame interval: 17.9ms average, 42ms worst, against 1.4ms of actual decode.
@@ -135,12 +177,12 @@ the same tunnel — it prints "Performing Streamed Install", hangs, and silently
 leaves the old APK running. **Stop the server before installing.** Several
 client changes appeared to do nothing for exactly this reason.
 
-**Force-killing the server wedges pen injection system-wide.** `taskkill /F`
-never runs `DestroySyntheticPointerDevice`. After dozens of force-kills,
-`InjectSyntheticPointerInput` kept returning TRUE while the cursor stayed frozen
-at one coordinate — injections accepted, nothing moved. `SetCursorPos` still
-worked, which is how it was isolated. **A reboot clears it.** Do not force-kill
-this process; let it exit.
+**Two Win32 paint traps, both of which this code hit.** Creating a GDI brush
+inside a paint handler leaks one object per paint — at two paints a second that
+is 7,200 an hour against a 10,000-object process limit, so the window starts
+failing to draw after about ninety minutes of uptime. And a parent that paints
+its whole client area underneath child controls, without `WS_CLIPCHILDREN` and
+without double buffering, is what visible flicker actually is.
 
 **120Hz on the MatePad is blocked by the vendor.** `preferredDisplayModeId`
 works and reaches SurfaceFlinger (`AGPService FrameRateManager ... sf: 120`),
@@ -159,36 +201,41 @@ signature was in the client log: USB failed with ECONNREFUSED immediately while
 Wi-Fi timed out after 3000ms — dropped packets, not a closed port.
 
 **Settled, do not revisit:** HEVC is measurably slower here (2.5–5.1ms against
-2.2–2.3ms) — measured, not argued. oneVPL and Intel Media SDK do not support
-Gen9 and are discontinued. A three-stage threaded pipeline was built and
-measured slower (43 -> 27 fps). `QualityVsSpeed=0` beats 90 (1.84ms vs 2.34ms).
-Release is no faster than Debug; the work is GPU-bound. Amyuni's virtual display
-driver is a dead end without their own installer tool.
+2.2–2.3ms) — measured, not argued, with Intel's H265 MFT present and usable.
+`--list-encoders` enumerates every hardware encoder and whether it actually
+activates; `--codec hevc` remains for retesting on better silicon, though the
+client decoder side is wired but unfinished (HEVC needs VPS handling). oneVPL
+and Intel Media SDK do not support Gen9 and are discontinued. A three-stage
+threaded pipeline was built and measured slower (43 -> 27 fps).
+`QualityVsSpeed=0` beats 90 (1.84ms vs 2.34ms). Release is no faster than Debug;
+the work is GPU-bound. Amyuni's virtual display driver is a dead end without
+their own installer tool.
 
 ---
 
 ## 6. Open work
 
-1. **Connection selector in the window** (auto / USB / Wi-Fi). Automatic works
-   well, so this is convenience. Omar asked for it.
-2. **Settings do not persist** across restarts.
-3. **The ink overlay's fade** — see section 5 for the shape the fix must take.
-4. **Fresco's own brush smoothing has never been tested with it disabled.**
-   Asked repeatedly, never confirmed. If it is on, it is deliberate trailing
-   that is not ours and could be a large share of what is left.
-5. **The Ugreen hub does not pass data** — no `VID_12D1` device appears when the
-   tablet is connected through it. Direct cable works.
+1. **Fresco's own brush smoothing has never been tested with it disabled.**
+   Asked five times, never confirmed. Costs thirty seconds and no code. If it is
+   on, it is deliberate trailing that is not ours, and on the numbers in section
+   4 it is plausibly the largest single thing left.
+2. **The ink overlay's fade.** See section 5 for the shape the fix must take —
+   rasterise, do not replay geometry. Two attempts that ignored this regressed
+   badly enough to look like a dropped connection.
+3. **Connection selector in the window** (auto / USB / Wi-Fi). Automatic picks
+   correctly today, so this is convenience.
+4. **The Ugreen hub does not pass data** — no `VID_12D1` device appears when the
+   tablet is connected through it. Direct cable works; Wi-Fi works better.
 
 ---
 
 ## 7. How to work on this
 
-- **Measure, do not argue.** Every real win this session came from an A/B on the
-  hardware, and every confident guess that skipped one was wrong. The three
-  external agents consulted (Codex, 0x Alpha, Antigravity) all failed
-  technically and contributed nothing; the numbers did the work.
+- **Measure, do not argue.** Every real win came from an A/B on the hardware,
+  and every confident guess that skipped one was wrong — including two of mine
+  that shipped regressions and one that cost a needless reboot.
 - **Verify the APK actually installed.** Stop the server first and look for
   "Success", not just "Performing Streamed Install".
-- **Do not force-kill the server.** See section 5.
+- **Do not force-kill the server** if you can avoid it; let it exit.
 - Omar reviews locally and says "تمام" before anything ships. Reply in Egyptian
   Arabic with English technical terms, short and consistent.
