@@ -1,0 +1,6 @@
+#include "resource.h"
+
+// Icon id 1 is what Windows Explorer shows for the exe, and what LoadIcon picks
+// up for the window and the tray. Keeping it as the FIRST icon in the file is
+// what makes Explorer use it.
+IDI_APPICON ICON "superclone.ico"

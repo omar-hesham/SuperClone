@@ -22,4 +22,6 @@ WindowsDriver/.vs/
 
 # Ready-to-run package: scripts are tracked, built binaries are not
 SuperClone/*.exe
+# the .ico IS tracked - it is a source asset, not a build output
+!SuperClone/superclone.ico
 SuperClone/*.apk

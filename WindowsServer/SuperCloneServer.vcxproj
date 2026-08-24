@@ -58,7 +58,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="CaptureManager.cpp" />
+    <ResourceCompile Include="app.rc" />
     <ClCompile Include="AppUi.cpp" />
+    <ClCompile Include="Settings.cpp" />
     <ClCompile Include="CompositionPin.cpp" />
     <ClCompile Include="Connection\ConnectionManager.cpp" />
     <ClCompile Include="CursorCompositor.cpp" />
@@ -74,6 +76,8 @@
     <ClInclude Include="AppUi.h" />
     <ClInclude Include="CompositionPin.h" />
     <ClInclude Include="StatusBoard.h" />
+    <ClInclude Include="Settings.h" />
+    <ClInclude Include="resource.h" />
     <ClInclude Include="Connection\ConnectionManager.h" />
     <ClInclude Include="CursorCompositor.h" />
     <ClInclude Include="Encoder.h" />

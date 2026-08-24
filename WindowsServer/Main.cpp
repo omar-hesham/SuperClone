@@ -13,6 +13,7 @@
 #include "Transport/AdbTransportManager.h"
 #include "AppUi.h"
 #include "StatusBoard.h"
+#include "Settings.h"
 #include "Connection/ConnectionManager.h"
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
@@ -78,6 +79,8 @@ int main(int argc, char* argv[]) {
     // than the UI, which is every debugging session in this project so far.
     bool consoleOnly = false;
     bool listEncoders = false;
+    bool qualityFromFlag = false;
+    bool displayFromFlag = false;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
     // Encode scale: 1.0 = pixel-exact, lower trades sharpness for a smoother
@@ -89,6 +92,7 @@ int main(int argc, char* argv[]) {
         else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
         else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
+            displayFromFlag = true;
             if (std::strcmp(v, "auto-virtual") == 0 || std::strcmp(v, "auto") == 0) {
                 displayAutoVirtual = true;
             } else {
@@ -108,6 +112,7 @@ int main(int argc, char* argv[]) {
             }
         }
         else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
+            qualityFromFlag = true;
             const char* v = argv[++i];
             if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;
             else if (std::strcmp(v, "balanced") == 0) encodeScale = 0.75;
@@ -146,6 +151,38 @@ int main(int argc, char* argv[]) {
     if (listEncoders) {
         Encoder::ListHardwareEncoders();
         return 0;
+    }
+
+    // Last session's choices, unless this run was explicit about them. A flag
+    // is someone saying what they want right now; the file is what they wanted
+    // last time.
+    settings::Load();
+    if (!qualityFromFlag) {
+        switch (Status().quality.load()) {
+        case 1:  encodeScale = 0.75; break;
+        case 2:  encodeScale = 0.60; break;
+        default: encodeScale = 1.00; break;
+        }
+    } else {
+        Status().quality.store(encodeScale >= 0.999 ? 0 : (encodeScale >= 0.70 ? 1 : 2));
+    }
+    if (!displayFromFlag) {
+        // A remembered index can outlive the monitor it referred to - Omar's
+        // virtual display was DISPLAY24 before a reboot and DISPLAY8 after.
+        // A stale choice must degrade to "find the virtual display", never to
+        // a failed capture and test-pattern mode.
+        const int saved = Status().displayChoice.load();
+        const int available = int(CaptureManager::DescribeOutputs().size());
+        if (saved >= 0 && saved < available) {
+            displayIndex = UINT(saved);
+            displayAutoVirtual = false;
+        } else if (saved >= 0) {
+            std::cout << "[settings] saved display " << saved
+                      << " no longer exists - using the virtual display" << std::endl;
+            Status().displayChoice.store(-1);
+        }
+    } else {
+        Status().displayChoice.store(displayAutoVirtual ? -1 : int(displayIndex));
     }
 
     std::cout << "Available displays:" << std::endl;
@@ -359,6 +396,7 @@ int main(int argc, char* argv[]) {
             if (want >= 0) { displayIndex = UINT(want); displayAutoVirtual = false; }
             else           { displayAutoVirtual = true; }
             settingsChanged = capturePipeline;
+            settings::Save();
             std::cout << "[settings] applying: quality=" << Status().quality.load()
                       << " mode=" << Status().mode.load()
                       << " display=" << want << std::endl;

@@ -1,6 +1,7 @@
 #include "AppUi.h"
 #include "StatusBoard.h"
 #include "CaptureManager.h"
+#include "resource.h"
 
 #include <shellapi.h>
 #include <string>
@@ -55,7 +56,8 @@ void AddTray(HWND hwnd) {
     g_Tray.uID = kTrayId;
     g_Tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_Tray.uCallbackMessage = kTrayMsg;
-    g_Tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    HICON appIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON));
+    g_Tray.hIcon = appIcon ? appIcon : LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(g_Tray.szTip, L"SuperClone");
     Shell_NotifyIconW(NIM_ADD, &g_Tray);
 }
@@ -182,10 +184,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_Display, CB_ADDSTRING, 0,
                          LPARAM((L"Clone  -  " + Widen(d)).c_str()));
         }
-        SendMessageW(g_Display, CB_SETCURSEL, 0, 0);
 
-        SendMessageW(draw, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(sharp, BM_SETCHECK, BST_CHECKED, 0);
+        // Show what was actually loaded, not the compiled-in default. A window
+        // that always opens on "Drawing / Sharp" while the pipeline runs
+        // something else is worse than no window at all.
+        const int savedMode = Status().mode.load();
+        const int savedQuality = Status().quality.load();
+        const int savedDisplay = Status().displayChoice.load();
+        CheckRadioButton(hwnd, kIdModeDraw, kIdModeView,
+                         savedMode == 1 ? kIdModeView : kIdModeDraw);
+        CheckRadioButton(hwnd, kIdQSharp, kIdQSmooth,
+                         savedQuality == 1 ? kIdQBalanced
+                         : (savedQuality == 2 ? kIdQSmooth : kIdQSharp));
+        const LRESULT items = SendMessageW(g_Display, CB_GETCOUNT, 0, 0);
+        const LRESULT wanted = savedDisplay < 0 ? 0 : savedDisplay + 1;
+        SendMessageW(g_Display, CB_SETCURSEL, WPARAM(wanted < items ? wanted : 0), 0);
+        (void)draw; (void)sharp;
 
         g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
                      24, 372, 160, 32, kIdPause);
@@ -293,6 +307,8 @@ void AppUi::ThreadMain() {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
