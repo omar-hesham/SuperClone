@@ -19,3 +19,7 @@ WindowsDriver/.vs/
 
 # Misc
 *.log
+
+# Ready-to-run package: scripts are tracked, built binaries are not
+SuperClone/*.exe
+SuperClone/*.apk
