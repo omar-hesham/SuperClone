@@ -25,6 +25,15 @@ struct StatusBoard {
     std::atomic<bool> pauseRequested{ false };
     std::atomic<bool> quitRequested{ false };
 
+    // Settings the user can change while it runs. Applying them means rebuilding
+    // the encoder, so the pipeline waits for applyRequested rather than reacting
+    // to every click, and reuses the same teardown path the hot-plug watchdog
+    // already uses instead of inventing a second one.
+    std::atomic<int>  quality{ 0 };        // 0 sharp, 1 balanced, 2 smooth
+    std::atomic<int>  mode{ 0 };           // 0 drawing (bits to spare), 1 viewing
+    std::atomic<int>  displayChoice{ -1 }; // -1 auto-virtual, else a display index
+    std::atomic<bool> applyRequested{ false };
+
     void SetText(std::string* slot, const std::string& v) {
         std::lock_guard<std::mutex> lock(m_Mutex);
         *slot = v;

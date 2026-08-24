@@ -93,6 +93,59 @@ static bool SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value, co
     return true;
 }
 
+// Prints every hardware video-encoder MFT this machine actually exposes, and
+// for each one whether it can be activated right now. A registered MFT is not
+// the same as a usable one - a disabled GPU leaves its encoder registered but
+// dead, which is exactly what the Quadro does on this machine.
+void Encoder::ListHardwareEncoders() {
+    const struct { const wchar_t* label; GUID subtype; } codecs[] = {
+        { L"H.264", MFVideoFormat_H264 },
+        { L"HEVC",  MFVideoFormat_HEVC },
+        { L"AV1",   MFVideoFormat_AV1  },
+    };
+
+    if (FAILED(MFStartup(MF_VERSION))) {
+        std::cout << "[encoders] Media Foundation would not start" << std::endl;
+        return;
+    }
+
+    for (const auto& codec : codecs) {
+        MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, MFVideoFormat_NV12 };
+        MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, codec.subtype };
+        IMFActivate** acts = nullptr;
+        UINT32 n = 0;
+        HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                               MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                               &inInfo, &outInfo, &acts, &n);
+        std::wcout << L"[encoders] " << codec.label << L": ";
+        if (FAILED(hr) || n == 0) {
+            std::wcout << L"none" << std::endl;
+            if (acts) CoTaskMemFree(acts);
+            continue;
+        }
+        std::wcout << n << L" found" << std::endl;
+        for (UINT32 i = 0; i < n; ++i) {
+            wchar_t name[256]{};
+            UINT32 len = 0;
+            acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, 255, &len);
+            IMFTransform* t = nullptr;
+            const HRESULT act = acts[i]->ActivateObject(IID_PPV_ARGS(&t));
+            std::wcout << L"    " << (name[0] ? name : L"(unnamed)") << L"  -  ";
+            if (SUCCEEDED(act) && t) {
+                std::wcout << L"USABLE" << std::endl;
+                t->Release();
+                acts[i]->ShutdownObject();
+            } else {
+                std::wcout << L"registered but will not activate (0x"
+                           << std::hex << act << std::dec << L")" << std::endl;
+            }
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+    }
+    MFShutdown();
+}
+
 bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
                          UINT width, UINT height, UINT fps, UINT bitrateBps,
                          Pref pref) {

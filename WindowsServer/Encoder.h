@@ -39,6 +39,10 @@ public:
 
     void Cleanup();
 
+    // Diagnostic: what encoders does this machine really have, and which of
+    // them can actually be activated? Answers "are we using the fastest one".
+    static void ListHardwareEncoders();
+
 private:
     bool CreateVideoProcessor(ID3D11Device* pDevice);
     bool ConvertToNv12(ID3D11Texture2D* pBgraTexture, ID3D11Texture2D** ppNv12);

@@ -72,6 +72,7 @@ int main(int argc, char* argv[]) {
     // The window is the default now. --console is for when the log matters more
     // than the UI, which is every debugging session in this project so far.
     bool consoleOnly = false;
+    bool listEncoders = false;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
     // Encode scale: 1.0 = pixel-exact, lower trades sharpness for a smoother
@@ -93,6 +94,7 @@ int main(int argc, char* argv[]) {
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--no-usb") == 0) noUsb = true;
         else if (std::strcmp(argv[i], "--console") == 0) consoleOnly = true;
+        else if (std::strcmp(argv[i], "--list-encoders") == 0) listEncoders = true;
         else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;
@@ -128,6 +130,11 @@ int main(int argc, char* argv[]) {
     // every sleep_until in the pacing path up to a whole tick, which capped a
     // 62fps source at ~30fps output (measured). Released at exit.
     timeBeginPeriod(1);
+
+    if (listEncoders) {
+        Encoder::ListHardwareEncoders();
+        return 0;
+    }
 
     std::cout << "Available displays:" << std::endl;
     CaptureManager::ListOutputs();
