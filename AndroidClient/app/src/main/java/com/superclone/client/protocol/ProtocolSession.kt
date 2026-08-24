@@ -63,6 +63,8 @@ class ProtocolSession(
     var negotiatedWidth = 0; private set
     var negotiatedHeight = 0; private set
     var negotiatedFps = 0; private set
+    /** 1 = AVC, 2 = HEVC. The server decides; we configure the decoder to match. */
+    var negotiatedCodec = Protocol.CODEC_AVC; private set
 
     init {
         socket.tcpNoDelay = true
@@ -102,6 +104,7 @@ class ProtocolSession(
             }
             if (type != Protocol.MSG_HELLO_ACK || payload.size != Protocol.HELLO_ACK_SIZE) return false
 
+            negotiatedCodec = payload[2].toInt() and 0xFF
             negotiatedFps = payload[3].toInt() and 0xFF
             negotiatedWidth = readShort(payload, 4)
             negotiatedHeight = readShort(payload, 6)
@@ -110,7 +113,7 @@ class ProtocolSession(
 
             socket.soTimeout = 0 // watchdog owns liveness from here on
             lastRxMs = SystemClock.elapsedRealtime()
-            Log.d(tag, "Handshake OK: ${negotiatedWidth}x${negotiatedHeight}@${negotiatedFps}, hb=$heartbeatMs/$deadMs")
+            Log.d(tag, "Handshake OK: ${negotiatedWidth}x${negotiatedHeight}@${negotiatedFps} codec=$negotiatedCodec, hb=$heartbeatMs/$deadMs")
             true
         } catch (e: Exception) {
             Log.e(tag, "Handshake failed: ${e.message}")

@@ -23,6 +23,10 @@ public:
     // Omar's Quadro is known to crash under some workloads, so QSV must stay
     // reachable with a single flag while sensitive work is on screen.
     enum class Pref { Auto, QuickSync, Nvenc };
+    // H.265 exists on this iGPU and goes unused. Selectable so the question
+    // "would it be faster" can be answered by measuring instead of arguing.
+    enum class Codec { H264, Hevc };
+    static Codec s_Codec;
 
     // srcWidth/srcHeight are the captured desktop size; width/height are what
     // we actually ENCODE. Encoding smaller than we capture is free (the D3D11

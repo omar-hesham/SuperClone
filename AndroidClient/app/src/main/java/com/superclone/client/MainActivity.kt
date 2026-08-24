@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile private var videoDecoder: VideoDecoder? = null
     @Volatile private var surfaceActive = false
     private val decoderLock = Any()
+    private var negotiatedCodec = Protocol.CODEC_AVC
     private var negotiatedWidth = 2456  // MatePad 11.5 native panel
     private var negotiatedHeight = 1600
     private var syntheticCount = 0L
@@ -159,7 +160,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
 
-                override fun onConnected(transportName: String, width: Int, height: Int, fps: Int) {
+                override fun onConnected(transportName: String, width: Int, height: Int, fps: Int, codec: Int) {
+                    negotiatedCodec = codec
                     negotiatedWidth = width
                     negotiatedHeight = height
                     runOnUiThread { applyAspectRatio(width, height) }
@@ -179,7 +181,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     synchronized(decoderLock) {
                         if (!surfaceActive) return
                         val decoder = videoDecoder ?: VideoDecoder(
-                            surfaceView.holder.surface, negotiatedWidth, negotiatedHeight)
+                            surfaceView.holder.surface, negotiatedWidth, negotiatedHeight,
+                            negotiatedCodec)
                             .also { it.start(); videoDecoder = it }
                         decoder.decodeFrame(payload, flags and Protocol.FLAG_VIDEO_CONFIG != 0)
                     }

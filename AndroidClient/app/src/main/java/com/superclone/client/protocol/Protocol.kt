@@ -36,6 +36,7 @@ object Protocol {
     const val INPUT_BATCH_HEADER_SIZE = 2
 
     const val CODEC_AVC = 1
+    const val CODEC_HEVC = 2
     const val ROLE_CLIENT = 1
 }
 

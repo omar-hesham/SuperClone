@@ -31,6 +31,12 @@ enum MsgType : uint8_t {
 };
 
 // VIDEO_FRAME flags
+// 1 = AVC (H.264), 2 = HEVC (H.265). The server picks and tells the client in
+// HELLO_ACK; the client configures its decoder from that byte.
+constexpr uint8_t CODEC_AVC  = 1;
+constexpr uint8_t CODEC_HEVC = 2;
+extern uint8_t g_ServerCodec;
+
 constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS and contains an IDR
 constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
 

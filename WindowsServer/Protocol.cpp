@@ -6,6 +6,8 @@
 
 namespace superclone {
 
+uint8_t g_ServerCodec = CODEC_AVC;
+
 static inline void Store32(uint8_t* p, uint32_t v) {
     p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v);
 }
@@ -111,7 +113,7 @@ bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_
     uint8_t ack[HELLO_ACK_PAYLOAD_SIZE];
     ack[0] = PROTO_VER_MAJOR;
     ack[1] = PROTO_VER_MINOR;
-    ack[2] = 1; // codec: AVC
+    ack[2] = g_ServerCodec;
     ack[3] = fps;
     Store16(ack + 4, width);
     Store16(ack + 6, height);

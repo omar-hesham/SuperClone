@@ -97,6 +97,8 @@ static bool SetCodecApiUint32(ICodecAPI* api, const GUID& guid, UINT32 value, co
 // for each one whether it can be activated right now. A registered MFT is not
 // the same as a usable one - a disabled GPU leaves its encoder registered but
 // dead, which is exactly what the Quadro does on this machine.
+Encoder::Codec Encoder::s_Codec = Encoder::Codec::H264;
+
 void Encoder::ListHardwareEncoders() {
     const struct { const wchar_t* label; GUID subtype; } codecs[] = {
         { L"H.264", MFVideoFormat_H264 },
@@ -179,7 +181,8 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
 
     // Find a hardware H.264 encoder MFT (NVENC / QuickSync / AMF).
     MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, MFVideoFormat_NV12 };
-    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, MFVideoFormat_H264 };
+    const GUID wantSubtype = (s_Codec == Codec::Hevc) ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, wantSubtype };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
     hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
@@ -302,13 +305,15 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
     IMFMediaType* outType = nullptr;
     MFCreateMediaType(&outType);
     outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    outType->SetGUID(MF_MT_SUBTYPE, wantSubtype);
     outType->SetUINT32(MF_MT_AVG_BITRATE, bitrateBps);
     MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, m_Width, m_Height);
     MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, m_Fps, 1);
     MFSetAttributeRatio(outType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    // HEVC has its own profile enum; Main is the only one Gen9 offers either way.
+    if (s_Codec == Codec::Hevc) outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+    else                        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
     hr = m_pEncoder->SetOutputType(0, outType, 0);
     outType->Release();
     if (FAILED(hr)) {
@@ -348,7 +353,8 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
     m_pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     m_Streaming = true;
 
-    std::cout << "[encoder] H.264 " << m_Width << "x" << m_Height << " @" << m_Fps
+    std::cout << "[encoder] " << (s_Codec == Codec::Hevc ? "H.265" : "H.264")
+              << " " << m_Width << "x" << m_Height << " @" << m_Fps
               << "fps, " << bitrateBps / 1000000 << " Mbit/s CBR" << std::endl;
     return true;
 }

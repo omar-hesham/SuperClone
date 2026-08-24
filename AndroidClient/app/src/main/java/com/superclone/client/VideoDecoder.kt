@@ -8,7 +8,17 @@ import android.view.Surface
 import com.superclone.client.protocol.Protocol
 import java.nio.ByteBuffer
 
-class VideoDecoder(private val surface: Surface, private val width: Int, private val height: Int) {
+class VideoDecoder(
+    private val surface: Surface,
+    private val width: Int,
+    private val height: Int,
+    private val codec: Int = Protocol.CODEC_AVC,
+) {
+    // The server chooses the codec and says so in HELLO_ACK. This machine has an
+    // unused Intel HEVC encoder, and the only way to know whether it is actually
+    // faster here is to run it end to end.
+    private val mime = if (codec == Protocol.CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC
+                       else MediaFormat.MIMETYPE_VIDEO_AVC
     private val tag = "SuperClone_Decoder"
     private var decoder: MediaCodec? = null
     private var isConfigured = false
@@ -23,7 +33,7 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
         // can poison the codec instance - recreate it per attempt.
         for (attempt in 0..2) {
             try {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                val format = MediaFormat.createVideoFormat(mime, width, height)
                 if (attempt <= 1) {
                     // Oversized IDRs overflow heuristic input buffers and leak
                     // the dequeued index - a permanent black screen.
@@ -36,7 +46,7 @@ class VideoDecoder(private val surface: Surface, private val width: Int, private
                 if (attempt == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val codec = MediaCodec.createDecoderByType(mime)
                 try {
                     codec.configure(format, surface, null, 0)
                     codec.start()

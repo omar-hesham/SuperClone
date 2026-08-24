@@ -95,6 +95,13 @@ int main(int argc, char* argv[]) {
         else if (std::strcmp(argv[i], "--no-usb") == 0) noUsb = true;
         else if (std::strcmp(argv[i], "--console") == 0) consoleOnly = true;
         else if (std::strcmp(argv[i], "--list-encoders") == 0) listEncoders = true;
+        else if (std::strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (std::strcmp(v, "hevc") == 0 || std::strcmp(v, "h265") == 0) {
+                Encoder::s_Codec = Encoder::Codec::Hevc;
+                superclone::g_ServerCodec = superclone::CODEC_HEVC;
+            }
+        }
         else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;

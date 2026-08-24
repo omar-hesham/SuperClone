@@ -22,7 +22,7 @@ class ConnectionManager(
 ) {
     interface Listener {
         fun onState(state: ConnectionState, detail: String)
-        fun onConnected(transportName: String, width: Int, height: Int, fps: Int)
+        fun onConnected(transportName: String, width: Int, height: Int, fps: Int, codec: Int)
         fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray)
     }
 
@@ -95,7 +95,7 @@ class ConnectionManager(
                     session = null
                     return
                 }
-                listener.onConnected(transport.name, s.negotiatedWidth, s.negotiatedHeight, s.negotiatedFps)
+                listener.onConnected(transport.name, s.negotiatedWidth, s.negotiatedHeight, s.negotiatedFps, s.negotiatedCodec)
                 listener.onState(ConnectionState.STREAMING, transport.name)
 
                 val startedAt = System.currentTimeMillis()
