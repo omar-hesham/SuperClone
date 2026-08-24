@@ -20,6 +20,8 @@ namespace {
 
 const wchar_t kClass[] = L"SuperCloneAppWindow";
 constexpr UINT kTrayMsg = WM_APP + 1;
+// External launchers post this instead of force-killing the process.
+constexpr UINT kQuitMsg = WM_APP + 2;
 constexpr UINT kTrayId = 1;
 constexpr UINT kTimerId = 1;
 
@@ -252,6 +254,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
         }
+        return 0;
+    case kQuitMsg:
+        // The polite shutdown door. Stop-Process -Force never runs
+        // DestroySyntheticPointerDevice, and a leaked synthetic pen wedges
+        // injection system-wide until a reboot - launchers must come through
+        // here, exactly like the tray Quit does.
+        Status().quitRequested.store(true);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
         return 0;
     case WM_TIMER: {
         // Just the status block. Invalidating the whole client area repainted

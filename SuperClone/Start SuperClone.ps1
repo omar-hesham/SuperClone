@@ -64,9 +64,37 @@ Write-Host 'Opening the app on the tablet...' -ForegroundColor Cyan
 
 Write-Host ''
 Write-Host 'Running. Press Ctrl+C to stop.' -ForegroundColor Green
+
+# Graceful shutdown, not a force kill. Stop-Process -Force never runs the
+# server's DestroySyntheticPointerDevice, and a leaked synthetic pen wedges
+# injection system-wide until reboot - which Ctrl+C here used to cause,
+# because the finally block fired while the server was still exiting cleanly.
+Add-Type -Namespace Win32 -Name Shutdown -MemberDefinition @'
+[DllImport("user32.dll", CharSet=CharSet.Unicode)]
+public static extern IntPtr FindWindow(string cls, string title);
+[DllImport("user32.dll")]
+public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+'@ -ErrorAction SilentlyContinue
 try {
     Wait-Process -Id $server.Id
 } finally {
-    if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+    if (-not $server.HasExited) {
+        # WM_APP+2 is the server's quit message (AppUi.cpp kQuitMsg).
+        # FindWindow by class works even when the window is hidden to the tray.
+        $hwnd = [Win32.Shutdown]::FindWindow('SuperCloneAppWindow', $null)
+        if ($hwnd -ne [IntPtr]::Zero) {
+            [Win32.Shutdown]::PostMessage($hwnd, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+            Write-Host 'Asking the server to stop cleanly...' -ForegroundColor DarkGray
+        }
+        $deadline = (Get-Date).AddSeconds(10)
+        while (-not $server.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 200
+            $server.Refresh()
+        }
+        if (-not $server.HasExited) {
+            Write-Host 'Server did not exit in 10s - forcing (this should never happen).' -ForegroundColor Yellow
+            Stop-Process -Id $server.Id -Force
+        }
+    }
     Write-Host 'Stopped.' -ForegroundColor Cyan
 }
