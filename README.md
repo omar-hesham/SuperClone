@@ -33,13 +33,47 @@ Ports: USB listener `127.0.0.1:8080` (dynamic fallback; the tablet always dials 
 
 ## Run
 
+**One command.** Plug the tablet in, then:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "tools\Start-SuperClone.ps1"
+```
+
+It waits for the tablet, starts the server on the virtual display, launches the app, and
+stops everything on Ctrl+C. Options: `-Quality sharp|balanced|smooth`, `-Display N`,
+`-Bitrate 42` (Mbit/s).
+
+### Where things live
+
+| What | Path |
+|---|---|
+| Server executable | `WindowsServerd\Debug\SuperCloneServer.exe` |
+| Android APK | `AndroidClientppuild\outputspk\debugpp-debug.apk` |
+| Launcher | `tools\Start-SuperClone.ps1` |
+| adb | `%LOCALAPPDATA%\Android\Sdk\platform-toolsdb.exe` |
+
+### By hand, if you prefer
+
 1. On the tablet (one-time): Settings → About → tap Build number 7x → Developer options →
    enable **USB debugging**. Use a **data** cable.
 2. Plug the tablet in, accept the RSA prompt ("Always allow").
-3. Start `SuperCloneServer.exe` (add `--test-pattern` to exercise the transport while the
-   encoder is still a stub). Watch for `[adb] USB-READY`.
+3. `SuperCloneServer.exe --display auto-virtual --quality sharp`. Watch for `[adb] USB-READY`.
 4. Launch **SuperClone Client** on the tablet — it auto-connects over USB.
    Tap the status card to set a Wi-Fi fallback IP (PC's LAN address, port 8081).
+
+Server flags: `--display N|auto-virtual`, `--list-displays`, `--quality sharp|balanced|smooth`,
+`--encoder auto|qsv|nvenc`, `--wifi-port N`, `--test-pattern`, `--help`.
+`SUPERCLONE_BITRATE` (Mbit/s) overrides the bitrate.
+
+### Reinstalling the Android app
+
+Build with `gradlew assembleDebug`, then **stop the server first** — `adb install` never
+completes while 42 Mbit/s of video is going through the same adb tunnel; it prints
+"Performing Streamed Install", hangs, and silently leaves the old APK running.
+
+```powershell
+adb install -r AndroidClientppuild\outputspk\debugpp-debug.apk
+```
 
 ### Extend mode (tablet as a real third display)
 
