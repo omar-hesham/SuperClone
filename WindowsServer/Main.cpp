@@ -56,7 +56,13 @@ static BOOL WINAPI ConsoleHandler(DWORD signal) {
 int main(int argc, char* argv[]) {
     bool testPattern = false;
     bool listDisplays = false;
-    bool displayAutoVirtual = false;    // --display auto-virtual
+    // Default ON. Running the exe with no arguments used to capture the primary
+    // 1920x1080 monitor, which is 16:9 against the tablet's 15.35:10 panel, so
+    // Omar double-clicked it and got letterbox bars back with no idea why. The
+    // whole point of this program is the tablet as a third display; capturing
+    // the virtual one is the only sane default. --display N still overrides,
+    // and if no virtual display exists this falls back to the primary anyway.
+    bool displayAutoVirtual = true;    // --display auto-virtual
     uint16_t wifiPort = 8081;
     // Without this the client always wins on USB and the Wi-Fi path never gets
     // exercised - which is exactly how it stayed untested this long.
@@ -76,6 +82,7 @@ int main(int argc, char* argv[]) {
                 displayAutoVirtual = true;
             } else {
                 displayIndex = UINT(std::atoi(v));
+                displayAutoVirtual = false;   // explicit choice wins
             }
         }
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
