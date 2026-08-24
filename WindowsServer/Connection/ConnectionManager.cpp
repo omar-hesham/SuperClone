@@ -1,4 +1,5 @@
 #include "ConnectionManager.h"
+#include "../StatusBoard.h"
 #include <iostream>
 
 namespace superclone {
@@ -156,6 +157,8 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
         [this](const InputEvent& ev) { if (m_OnInput) m_OnInput(ev); },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
 
+    Status().SetText(&Status().transport, kindName);
+    Status().SetText(&Status().note, "");
     if (m_OnState) m_OnState(std::string("Session started over ") + kindName);
 }
 

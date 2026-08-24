@@ -11,6 +11,8 @@
 #include "Protocol.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
+#include "AppUi.h"
+#include "StatusBoard.h"
 #include "Connection/ConnectionManager.h"
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
@@ -67,6 +69,9 @@ int main(int argc, char* argv[]) {
     // Without this the client always wins on USB and the Wi-Fi path never gets
     // exercised - which is exactly how it stayed untested this long.
     bool noUsb = false;
+    // The window is the default now. --console is for when the log matters more
+    // than the UI, which is every debugging session in this project so far.
+    bool consoleOnly = false;
     UINT displayIndex = 0;
     Encoder::Pref encoderPref = Encoder::Pref::Auto;
     // Encode scale: 1.0 = pixel-exact, lower trades sharpness for a smoother
@@ -87,6 +92,7 @@ int main(int argc, char* argv[]) {
         }
         else if (std::strcmp(argv[i], "--wifi-port") == 0 && i + 1 < argc) wifiPort = uint16_t(std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--no-usb") == 0) noUsb = true;
+        else if (std::strcmp(argv[i], "--console") == 0) consoleOnly = true;
         else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "sharp") == 0)       encodeScale = 1.0;
@@ -126,6 +132,19 @@ int main(int argc, char* argv[]) {
     std::cout << "Available displays:" << std::endl;
     CaptureManager::ListOutputs();
     if (listDisplays) return 0;
+
+    // The window comes up before the pipeline so the user sees something
+    // immediately instead of a black console while the encoder negotiates.
+    AppUi ui;
+    if (!consoleOnly) {
+        if (ui.Start()) {
+            Status().SetText(&Status().note, "Starting up...");
+            if (HWND console = GetConsoleWindow()) ShowWindow(console, SW_HIDE);
+        } else {
+            std::cout << "[ui] window could not be created - continuing headless"
+                      << std::endl;
+        }
+    }
 
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
@@ -182,6 +201,15 @@ int main(int argc, char* argv[]) {
         if (captureMgr.Width() > 0) {
             compositionPin.PinTo(captureMgr.OriginX(), captureMgr.OriginY(),
                                  captureMgr.Width(), captureMgr.Height());
+            Status().width.store(captureMgr.Width());
+            Status().height.store(captureMgr.Height());
+            {
+                char narrow[64]{};
+                WideCharToMultiByte(CP_UTF8, 0, captureMgr.DeviceName().c_str(), -1,
+                                    narrow, sizeof(narrow) - 1, nullptr, nullptr);
+                Status().SetText(&Status().displayName, narrow);
+            }
+            Status().SetText(&Status().note, "Waiting for the tablet to connect");
         }
 
         // H.264 wants even dimensions; round to a multiple of 16 so the
@@ -357,6 +385,16 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        Status().clientConnected.store(connectionMgr.HasActiveSession());
+        if (Status().quitRequested.load()) g_Running = false;
+        // Paused keeps the session and the tunnel alive and only stops sending,
+        // so resuming is instant instead of a full reconnect.
+        if (Status().pauseRequested.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            nextFrame = std::chrono::steady_clock::now();
+            continue;
+        }
+
         if (!connectionMgr.HasActiveSession()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             nextFrame = std::chrono::steady_clock::now();
@@ -472,6 +510,9 @@ int main(int argc, char* argv[]) {
                 const double sentN = statFrames ? double(statFrames) : 1.0;
                 const uint64_t coalesced = statSourcePresents > statCaptureAcquires
                     ? statSourcePresents - statCaptureAcquires : 0;
+                Status().fps.store(statFrames / secs);
+                Status().mbits.store((statBytes * 8.0 / secs) / 1e6);
+                Status().encodeMs.store((statEncodeUs / encodedN) / 1000.0);
                 std::cout << "[video] " << statFrames / secs << " fps, "
                           << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s"
                           << " | capture " << statCaptureAcquires / secs << "/s"

@@ -1,5 +1,6 @@
 #include <initguid.h>
 #include "Encoder.h"
+#include "StatusBoard.h"
 #include <mftransform.h>
 #include <icodecapi.h>
 #include <codecapi.h>
@@ -174,6 +175,14 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
         return false;
     }
     std::cout << "[encoder] Using " << chosenName << std::endl;
+    // The MFT friendly name is long and carries a registered-trademark sign that
+    // survives the narrowing as mojibake. The window wants a label, not a
+    // catalogue entry, so recognise the vendor and say that.
+    const char* label = "Hardware H.264";
+    if (strstr(chosenName, "Quick Sync")) label = "Intel Quick Sync";
+    else if (strstr(chosenName, "NVIDIA")) label = "NVIDIA NVENC";
+    else if (strstr(chosenName, "AMD")) label = "AMD VCE";
+    Status().SetText(&Status().encoderName, label);
 
     // Hardware encoders are async MFTs: unlock and drive them via events.
     IMFAttributes* attrs = nullptr;
