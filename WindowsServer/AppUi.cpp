@@ -83,10 +83,18 @@ void ShowTrayMenu(HWND hwnd) {
     DestroyMenu(menu);
 }
 
+// One brush for the lifetime of the window. The previous code called
+// CreateSolidBrush inside the paint handler and never deleted it, leaking a GDI
+// object every 500ms for as long as the program ran.
+HBRUSH BackgroundBrush() {
+    static HBRUSH brush = CreateSolidBrush(RGB(24, 26, 30));
+    return brush;
+}
+
 void DrawStatus(HWND hwnd, HDC dc) {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    FillRect(dc, &rc, CreateSolidBrush(RGB(24, 26, 30)));
+    FillRect(dc, &rc, BackgroundBrush());
     SetBkMode(dc, TRANSPARENT);
 
     StatusBoard& s = Status();
@@ -246,7 +254,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_TIMER: {
-        InvalidateRect(hwnd, nullptr, FALSE);
+        // Just the status block. Invalidating the whole client area repainted
+        // the region under every control as well, and the controls then redrew
+        // themselves on top - two paints per tick where one was needed.
+        RECT live{ 0, 0, 470, 186 };
+        InvalidateRect(hwnd, &live, FALSE);
         StatusBoard& s = Status();
         wchar_t tip[128];
         if (!s.clientConnected.load()) wcscpy_s(tip, L"SuperClone - waiting for the tablet");
@@ -258,7 +270,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        DrawStatus(hwnd, dc);
+        // Double buffered. Drawing straight to the window DC meant the client
+        // area was visibly cleared and then redrawn twice a second, which is
+        // the shimmer Omar was seeing.
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        DrawStatus(hwnd, mem);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -266,10 +290,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORBTN: {
         // Radio buttons draw their own label background. Left alone they come
         // out light grey on a dark window.
-        static HBRUSH bg = CreateSolidBrush(RGB(24, 26, 30));
         SetBkColor(HDC(wp), RGB(24, 26, 30));
         SetTextColor(HDC(wp), RGB(225, 230, 238));
-        return LRESULT(bg);
+        return LRESULT(BackgroundBrush());
     }
     case WM_ERASEBKGND:
         return 1;   // painted in WM_PAINT; erasing here just flickers
@@ -313,7 +336,7 @@ void AppUi::ThreadMain() {
 
     HWND hwnd = CreateWindowExW(
         0, kClass, L"SuperClone",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 470, 490,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) { m_Stop.store(true); return; }
