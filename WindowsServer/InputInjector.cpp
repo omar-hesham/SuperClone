@@ -10,6 +10,18 @@ bool InputInjector::Initialize() {
         std::cerr << "[input] CreateSyntheticPointerDevice failed: " << GetLastError() << std::endl;
         return false;
     }
+    // Clear any pointer the SYSTEM still thinks is down. Force-killing this
+    // process (which happened dozens of times during development) never runs
+    // DestroySyntheticPointerDevice, and a pen left mid-stroke wedges the
+    // injection path: Windows keeps returning TRUE and moving nothing.
+    POINTER_TYPE_INFO info{};
+    info.type = PT_PEN;
+    POINTER_PEN_INFO& pen = info.penInfo;
+    pen.pointerInfo.pointerType = PT_PEN;
+    pen.pointerInfo.pointerId = 0;
+    pen.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+    InjectSyntheticPointerInput(m_Device, &info, 1);
+
     std::cout << "[input] Synthetic pen device ready (pressure-capable)" << std::endl;
     return true;
 }
@@ -25,8 +37,16 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
     info.type = PT_PEN;
     POINTER_PEN_INFO& pen = info.penInfo;
     pen.pointerInfo.pointerType = PT_PEN;
-    pen.pointerInfo.ptPixelLocation.x = originX + LONG(nx * (screenWidth - 1));
-    pen.pointerInfo.ptPixelLocation.y = originY + LONG(ny * (screenHeight - 1));
+    // ptPixelLocation is measured from the top-left of the VIRTUAL DESKTOP, not
+    // from the primary monitor. Those are the same point only while every
+    // display sits at a non-negative coordinate. The moment Omar dragged the
+    // virtual display to the LEFT of his primary, the desktop origin became
+    // (-1640, 0) and every injection landed 1640px off - y stayed exact, x was
+    // out by precisely the virtual display's width, which is what gave it away.
+    const LONG vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const LONG vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    pen.pointerInfo.ptPixelLocation.x = originX + LONG(nx * (screenWidth - 1)) - vx;
+    pen.pointerInfo.ptPixelLocation.y = originY + LONG(ny * (screenHeight - 1)) - vy;
 
     POINTER_FLAGS flags;
     switch (ev.action) {
@@ -75,9 +95,14 @@ void InputInjector::Inject(const InputEvent& ev, UINT screenWidth, UINT screenHe
 
     const BOOL ok = InjectSyntheticPointerInput(m_Device, &info, 1);
     if (ev.action == 0) { // pen-down only: enough to verify placement, no spam
+        // Where the pointer ACTUALLY landed, not just where we asked. Windows can
+        // accept an injection, return TRUE, and put it somewhere else - or nowhere.
+        POINT actual{};
+        GetCursorPos(&actual);
         std::cout << "[pen] down at (" << pen.pointerInfo.ptPixelLocation.x
                   << "," << pen.pointerInfo.ptPixelLocation.y
-                  << ") pressure=" << pen.pressure << (ok ? "" : " FAILED") << std::endl;
+                  << ") pressure=" << pen.pressure << (ok ? "" : " FAILED")
+                  << " | cursor now (" << actual.x << "," << actual.y << ")" << std::endl;
     }
     if (!ok) {
         static bool warned = false;
