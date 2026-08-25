@@ -127,6 +127,23 @@ class InkFrontBuffer(private val inkSurface: SurfaceView) : LocalInk {
     @Volatile override var inkEnabled = true
 
     init {
+        // The ink layer is the latency-critical one; vote it up too. Both
+        // surfaces voting is how the scheduler sees a consistent request.
+        inkSurface.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+            override fun surfaceCreated(h: android.view.SurfaceHolder) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    runCatching {
+                        h.surface?.takeIf { it.isValid }?.setFrameRate(
+                            120f,
+                            android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                            android.view.Surface.CHANGE_FRAME_RATE_ALWAYS,
+                        )
+                    }
+                }
+            }
+            override fun surfaceChanged(h: android.view.SurfaceHolder, f: Int, w: Int, ht: Int) {}
+            override fun surfaceDestroyed(h: android.view.SurfaceHolder) {}
+        })
         inkSurface.setZOrderOnTop(true)
         inkSurface.holder.setFormat(PixelFormat.TRANSLUCENT)
         // Local reference so the callbacks below can reach the renderer even

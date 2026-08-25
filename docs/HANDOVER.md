@@ -220,10 +220,29 @@ failing to draw after about ninety minutes of uptime. And a parent that paints
 its whole client area underneath child controls, without `WS_CLIPCHILDREN` and
 without double buffering, is what visible flicker actually is.
 
-**120Hz on the MatePad is blocked by the vendor.** `preferredDisplayModeId`
-works and reaches SurfaceFlinger (`AGPService FrameRateManager ... sf: 120`),
-then Huawei's layer logs `final refresh rate 60` and pins the 60Hz mode. Not
-reachable from the app.
+**120Hz on the MatePad is blocked by the vendor, and this has now been chased
+to the end.** Everything an app is allowed to do has been tried and measured:
+
+- `preferredDisplayModeId` reaches SurfaceFlinger, which reports `sf: 120`.
+  Huawei's `AGPService FrameRateManager` then logs `final refresh rate 60`.
+- `Surface.setFrameRate(120f, ..., CHANGE_FRAME_RATE_ALWAYS)` on both the video
+  and ink surfaces **executes successfully with no exception on API 31** - and
+  the display stays at 60.00fps across ten samples while streaming. The call is
+  accepted and ignored.
+- `peak_refresh_rate` is already `120.0` in system settings, so that is not the
+  gate either. `min_refresh_rate` is 0.
+- The panel genuinely supports 60/90/120 and does switch modes live - it hits
+  90 briefly during app launch, then settles back to 60.
+
+The mechanism is a per-package classification: the vendor log carries
+`currPkgName - <pkg>, type - N, lcdFps - M`, and this app is always `type = -1`
+(unclassified) while e.g. YouTube is `type = 8`. The decision chain is visible
+in one line: `sf: 120` -> `limited by highVotesFps 90` -> `final refresh rate 60`.
+
+The vote code stays in `MainActivity.voteForHighRefreshRate` and `InkFrontBuffer`
+because it is the documented, correct thing to do and would work on a device
+whose vendor does not override it. On this tablet it buys nothing. Treat 60Hz as
+a hard constraint and budget the two vsync waits accordingly.
 
 **Enabling the Quadro P3000 breaks screen capture entirely.** With it enabled,
 `DuplicateOutput` returns `DXGI_ERROR_UNSUPPORTED` from every adapter, Intel

@@ -11,6 +11,7 @@ import android.util.Log
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -157,7 +158,40 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Ask the display for a rate, because right now nobody asks.
+     *
+     * dumpsys SurfaceFlinger showed "Frame Rate Overrides (setFrameRate): {}" -
+     * completely empty - so no layer on this device votes at all and the panel
+     * falls back to whatever Huawei's frame-rate manager picks, which is 60.
+     * The panel does support 90 and 120 and does switch modes live, and this
+     * app has been observed at 90, so the ceiling is not fixed. A vote costs
+     * nothing and is the only documented way an app expresses the rate it wants.
+     */
+    private fun voteForHighRefreshRate(holder: SurfaceHolder) {
+        Log.i("SuperClone_Rate", "vote entry: api=${Build.VERSION.SDK_INT}")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val surface = holder.surface
+            if (surface == null || !surface.isValid) {
+                Log.i("SuperClone_Rate", "no valid surface yet (null=${surface == null})")
+                return
+            }
+            // The panel's fastest mode. CHANGE_FRAME_RATE_ALWAYS says a visible
+            // mode switch is acceptable - we would rather have the rate.
+            surface.setFrameRate(
+                120f,
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ALWAYS,
+            )
+            Log.i("SuperClone_Rate", "setFrameRate(120) called on the video surface, api=${Build.VERSION.SDK_INT}")
+        } catch (e: Throwable) {
+            Log.i("SuperClone_Rate", "setFrameRate refused: ${e::class.java.simpleName}: ${e.message}")
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        voteForHighRefreshRate(holder)
         surfaceActive = true
         val manager = ConnectionManager(
             transportsProvider = {
