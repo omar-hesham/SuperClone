@@ -81,7 +81,11 @@ try {
     if (-not $server.HasExited) {
         # WM_APP+2 is the server's quit message (AppUi.cpp kQuitMsg).
         # FindWindow by class works even when the window is hidden to the tray.
-        $hwnd = [Win32.Shutdown]::FindWindow('SuperCloneAppWindow', $null)
+        # The title argument MUST be [NullString]::Value: a bare $null becomes
+        # an empty string, which only matches windows titled nothing - and
+        # Process.MainWindowHandle is useless here anyway, because with the
+        # window hidden it reports the topmost CompositionPin instead.
+        $hwnd = [Win32.Shutdown]::FindWindow('SuperCloneAppWindow', [NullString]::Value)
         if ($hwnd -ne [IntPtr]::Zero) {
             [Win32.Shutdown]::PostMessage($hwnd, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
             Write-Host 'Asking the server to stop cleanly...' -ForegroundColor DarkGray
