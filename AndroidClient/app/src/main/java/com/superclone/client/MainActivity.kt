@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -31,7 +32,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusText: TextView
-    private lateinit var inkOverlay: InkOverlay
+    // Local pen feedback. Front-buffered when the device supports it (the
+    // whole point: skip the vsync wait and the triple-buffer queue a normal
+    // View pays - that queue is the trailing dot under the pen tip), classic
+    // View overlay otherwise.
+    private lateinit var inkOverlay: LocalInk
+    private var inkFrontBuffer: InkFrontBuffer? = null
     private lateinit var prefs: SharedPreferences
     private var connectionManager: ConnectionManager? = null
     @Volatile private var videoDecoder: VideoDecoder? = null
@@ -58,9 +64,30 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         // Local pen feedback sits ON TOP of the video: the stroke appears the
         // instant the pen moves, while the real ink arrives a round trip later.
-        inkOverlay = InkOverlay(this)
-        root.addView(inkOverlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val inkSurface = SurfaceView(this).apply {
+                setZOrderOnTop(true)
+                holder.setFormat(PixelFormat.TRANSLUCENT)
+            }
+            root.addView(inkSurface, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            val fb = InkFrontBuffer(inkSurface)
+            if (fb.isValid) {
+                inkOverlay = fb
+                inkFrontBuffer = fb
+                Log.i("SuperClone", "Local ink via front-buffered rendering")
+            } else {
+                root.removeView(inkSurface)
+                inkOverlay = InkOverlay(this)
+                root.addView(inkOverlay as InkOverlay, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                Log.i("SuperClone", "Front buffer unsupported - classic ink overlay")
+            }
+        } else {
+            inkOverlay = InkOverlay(this)
+            root.addView(inkOverlay as InkOverlay, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
 
         statusText = TextView(this).apply {
             setBackgroundColor(Color.argb(180, 0, 0, 0))
@@ -206,6 +233,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         super.onDestroy()
+        inkFrontBuffer?.release()
         teardownExecutor.shutdown()
     }
 
@@ -346,6 +374,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @SuppressLint("ClickableViewAccessibility")
     private var uiTouchNs = 0L
     private var uiTouchCount = 0
+    private var downLogCount = 0
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         val tTouch0 = System.nanoTime()
@@ -365,6 +394,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 surfaceView.requestUnbufferedDispatch(ev)
                 val range = ev.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, ev.source)
                 pressureScale = if (range != null && range.max > 0.05f) 1f / range.max else 1f
+                // Pressure diagnosis: raw vs mapped vs device range. If raw
+                // varies across strokes but Fresco shows no weight change,
+                // the wire is fine and the loss is downstream of us; if raw
+                // is flat at the source, the digitizer path changed.
+                if (++downLogCount % 20 == 0) {
+                    Log.i("SuperClone_Pen",
+                        "DOWN #$downLogCount raw=${ev.getPressure(idx)} " +
+                        "mapped=${mapPressure(ev.getPressure(idx))} " +
+                        "scale=$pressureScale rangeMax=${range?.max}")
+                }
             }
 
             val pointerId = (ev.getPointerId(idx) and 0x0F) or penMods
@@ -409,7 +448,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         inkOverlay.onMove(ev.getX(idx), ev.getY(idx),
                                           mapPressure(ev.getPressure(idx)))
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> inkOverlay.onUp()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        inkOverlay.onUp(ev.getX(idx), ev.getY(idx),
+                                        mapPressure(ev.getPressure(idx)))
                 }
             }
         }

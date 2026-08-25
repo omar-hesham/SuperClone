@@ -38,4 +38,8 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+    // Front-buffered rendering for the local ink overlay: writes the stroke
+    // into the buffer the display is scanning out from, skipping the
+    // Choreographer wait and the triple-buffer queue a normal View pays.
+    implementation("androidx.graphics:graphics-core:1.0.3")
 }
