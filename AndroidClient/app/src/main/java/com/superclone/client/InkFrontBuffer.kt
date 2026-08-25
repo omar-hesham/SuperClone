@@ -66,6 +66,18 @@ class InkFrontBuffer(private val inkSurface: SurfaceView) : LocalInk {
     // applies on the very next stroke - A/B on hardware without a rebuild.
     private var decayMs = DEFAULT_DECAY_MS
     private var predictMs = DEFAULT_PREDICT_MS
+    // Local stroke width = base + scale * pressure^gamma.
+    //
+    // gamma 1.0 is the linear curve Omar tuned and signed off on; the quadratic
+    // curve that arrived with the front-buffer work made light pressure ~36%
+    // thinner (0.3 pressure: 3.3px -> 2.1px), which reads as the pen losing
+    // sensitivity even though the wire pressure is untouched and Fresco's own
+    // ink never changed. Live-tunable so this is a preference, not a rebuild:
+    //   adb shell settings put global superclone_ink_gamma 1.0
+    //   adb shell settings put global superclone_ink_scale 6.0
+    private var inkGamma = 1.0f
+    private var inkScale = 6.0f
+    private var inkBase = 1.5f
     private var maxLeadPx = DEFAULT_MAX_LEAD_PX
 
     private fun readTuning() {
@@ -75,6 +87,9 @@ class InkFrontBuffer(private val inkSurface: SurfaceView) : LocalInk {
             decayMs = Settings.Global.getFloat(cr, "superclone_ink_decay_ms",
                 DEFAULT_DECAY_MS.toFloat()).toDouble()
             predictMs = Settings.Global.getFloat(cr, "superclone_predict_ms", DEFAULT_PREDICT_MS)
+            inkGamma = Settings.Global.getFloat(cr, "superclone_ink_gamma", 1.0f)
+            inkScale = Settings.Global.getFloat(cr, "superclone_ink_scale", 6.0f)
+            inkBase  = Settings.Global.getFloat(cr, "superclone_ink_base", 1.5f)
             maxLeadPx = Settings.Global.getFloat(cr, "superclone_max_lead_px", DEFAULT_MAX_LEAD_PX)
         } catch (_: Exception) {
             // Settings not available; compiled-in defaults are safe answers.
@@ -262,7 +277,7 @@ class InkFrontBuffer(private val inkSurface: SurfaceView) : LocalInk {
             quadTo(tipX, tipY, (tipX + px) / 2f, (tipY + py) / 2f)
             lineTo(px, py)
         }
-        val width = 1.2f + pressure * pressure * 10f
+        val width = strokeWidth(pressure)
         val half = width / 2f + 3f + PAD
         renderer.renderFrontBufferedLayer(
             Piece(path, width,
@@ -274,13 +289,20 @@ class InkFrontBuffer(private val inkSurface: SurfaceView) : LocalInk {
         ensureTicks()
     }
 
+    /** Local preview width. Never touches what the wire carries to Fresco. */
+    private fun strokeWidth(pressure: Float): Float {
+        val p = pressure.coerceIn(0f, 1f)
+        val shaped = if (inkGamma == 1.0f) p else Math.pow(p.toDouble(), inkGamma.toDouble()).toFloat()
+        return inkBase + shaped * inkScale
+    }
+
     override fun onUp(x: Float, y: Float, pressure: Float) {
         // Snap the drawn stroke back onto the real ending point.
         if (renderer.isValid()) {
             val dx = x - tipX; val dy = y - tipY
             if (dx * dx + dy * dy > 1f) {
                 val path = Path().apply { moveTo(tipX, tipY); lineTo(x, y) }
-                val width = 1.2f + pressure * pressure * 10f
+                val width = strokeWidth(pressure)
                 val half = width / 2f + 3f + PAD
                 renderer.renderFrontBufferedLayer(
                     Piece(path, width,

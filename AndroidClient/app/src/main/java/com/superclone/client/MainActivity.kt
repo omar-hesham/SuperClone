@@ -319,9 +319,38 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
      * is below 1.0; raw forwarding made Fresco feel numb. Normalize to the
      * device's actual range, then a gamma lift so light strokes respond.
      */
+    // The wire pressure curve, and therefore what Fresco actually receives. The
+    // local preview is fed the SAME value, so what Omar sees is what the brush
+    // gets - tuning this tunes both together.
+    //
+    // gamma < 1 lifts light touches: at 0.7 a 0.2 press arrives as 0.32, at 0.5
+    // it arrives as 0.45. Lower = more sensitive at the light end, which is the
+    // end you feel. Live-tunable so this can be dialled in by drawing rather
+    // than by rebuilding:
+    //   adb shell settings put global superclone_pressure_gamma 0.55
+    private var pressureGamma = 0.7f
+    private var rawMin = 1f
+    private var rawMax = 0f
+    private var pressureSamples = 0
+
     private fun mapPressure(raw: Float): Float {
         val normalized = (raw * pressureScale).coerceIn(0f, 1f)
-        return Math.pow(normalized.toDouble(), 0.7).toFloat()
+        // Report the range actually being produced, so tuning is informed by
+        // this pen on this glass rather than by assumption.
+        if (normalized > 0f) {
+            if (normalized < rawMin) rawMin = normalized
+            if (normalized > rawMax) rawMax = normalized
+            if (++pressureSamples >= 600) {
+                Log.i("SuperClone_Pressure",
+                      "raw span ${"%.3f".format(rawMin)}..${"%.3f".format(rawMax)}" +
+                      "  gamma $pressureGamma" +
+                      "  -> wire ${"%.3f".format(Math.pow(rawMin.toDouble(), pressureGamma.toDouble()))}" +
+                      "..${"%.3f".format(Math.pow(rawMax.toDouble(), pressureGamma.toDouble()))}")
+                pressureSamples = 0; rawMin = 1f; rawMax = 0f
+            }
+        }
+        if (pressureGamma == 1.0f) return normalized
+        return Math.pow(normalized.toDouble(), pressureGamma.toDouble()).toFloat()
     }
 
     /**
@@ -426,6 +455,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 // Full-rate delivery: without this Android batches touch samples
                 // to vsync and a fast pen stroke arrives chunky and late.
                 surfaceView.requestUnbufferedDispatch(ev)
+                pressureGamma = runCatching {
+                    android.provider.Settings.Global.getFloat(
+                        contentResolver, "superclone_pressure_gamma", 0.7f)
+                }.getOrDefault(0.7f)
                 val range = ev.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, ev.source)
                 pressureScale = if (range != null && range.max > 0.05f) 1f / range.max else 1f
                 // Pressure diagnosis: raw vs mapped vs device range. If raw
