@@ -135,6 +135,31 @@ void Encoder::ListHardwareEncoders() {
             std::wcout << L"    " << (name[0] ? name : L"(unnamed)") << L"  -  ";
             if (SUCCEEDED(act) && t) {
                 std::wcout << L"USABLE" << std::endl;
+                // Which knobs does this encoder ACTUALLY accept? Cheaper to ask
+                // the driver than to argue from documentation - Gen9 rejects
+                // plenty that the headers declare.
+                ICodecAPI* api = nullptr;
+                if (SUCCEEDED(t->QueryInterface(IID_PPV_ARGS(&api))) && api) {
+                    const struct { const GUID& g; const wchar_t* label; UINT32 probe; } knobs[] = {
+                        { CODECAPI_AVEncLowPowerEncoder,      L"LowPowerEncoder (VDEnc fixed-function path)", 1 },
+                        { CODECAPI_AVEncVideoUsage,           L"VideoUsage = RealTime",                        1 },
+                        { CODECAPI_AVEncSliceControlMode,     L"SliceControlMode = MB-rows",                   2 },
+                        { CODECAPI_AVEncSliceControlSize,     L"SliceControlSize",                             4 },
+                        { CODECAPI_AVEncVideoMaxNumRefFrame,  L"MaxNumRefFrame = 1",                           1 },
+                        { CODECAPI_AVEncVideoMinQP,           L"MinQP",                                       18 },
+                        { CODECAPI_AVEncCommonLowLatency,     L"CommonLowLatency",                             1 },
+                    };
+                    for (const auto& k : knobs) {
+                        VARIANT v{}; v.vt = VT_UI4; v.ulVal = k.probe;
+                        const HRESULT hr = api->SetValue(&k.g, &v);
+                        std::wcout << L"        " << k.label << L": "
+                                   << (SUCCEEDED(hr) ? L"accepted"
+                                                     : L"rejected") ;
+                        if (FAILED(hr)) std::wcout << L" (0x" << std::hex << hr << std::dec << L")";
+                        std::wcout << std::endl;
+                    }
+                    api->Release();
+                }
                 t->Release();
                 acts[i]->ShutdownObject();
             } else {
@@ -265,6 +290,18 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
                           eAVEncCommonRateControlMode_CBR, "RateControlMode=CBR");
         SetCodecApiUint32(codecApi, CODECAPI_AVEncCommonMeanBitRate, bitrateBps, "MeanBitRate");
         SetCodecApiUint32(codecApi, CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount=0");
+        // Intel exposes two encode paths: the shader-assisted VME path and the
+        // fixed-function VDEnc "low power" path. --list-encoders proved Gen9
+        // ACCEPTS this knob and we were never setting it. Off by default until
+        // measured; SUPERCLONE_LOWPOWER=1 turns it on for the A/B.
+        {
+            char lp[8] = {}; size_t lpn = 0;
+            if (getenv_s(&lpn, lp, sizeof(lp), "SUPERCLONE_LOWPOWER") == 0 && lpn > 1 && lp[0] == '1') {
+                if (SetCodecApiUint32(codecApi, CODECAPI_AVEncLowPowerEncoder, 1, "LowPowerEncoder")) {
+                    std::cout << "[encoder] LowPowerEncoder (VDEnc) ON" << std::endl;
+                }
+            }
+        }
         // 0..100 where LOWER favours speed (higher = more quality, slower).
         // Two reviewers disagreed on the direction, so it is overridable and
         // was settled by measurement - see SUPERCLONE_QVS.
