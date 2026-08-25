@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File "SuperClone\Start SuperClone.ps1"
 | What | Where |
 |---|---|
 | Ready-to-run package | `SuperClone\` |
-| Desktop shortcut | `%USERPROFILE%\OneDrive\Desktop\SuperClone.lnk` — points at the exe, not the .bat, so no console flashes |
+| Desktop shortcut | `%USERPROFILE%\OneDrive\Desktop\SuperClone.lnk` — drives the packaged launcher with `-InstallApp`, so one double-click also refreshes the tablet APK. Regenerate with `tools\CreateDesktopShortcut.ps1`. |
 | Saved settings | `%LOCALAPPDATA%\SuperClone\settings.ini` — deliberately outside the package, so `SuperClone\` stays deletable |
 | Server source | `WindowsServer\` (VS2022, `SuperCloneServer.sln`) |
 | Client source | `AndroidClient\` (`gradlew assembleDebug`) |
@@ -94,7 +94,8 @@ Key files, and why each exists:
 | `WindowsServer/AppUi.cpp` | Window and tray, own thread, own message loop. |
 | `WindowsServer/Settings.cpp` | Four values, plain key=value. Not a config system. |
 | `WindowsServer/InputInjector.cpp` | Pen injection. Read the virtual-desktop trap in section 5 before touching it. |
-| `AndroidClient/.../InkOverlay.kt` | Draws the stroke locally so the round trip is not what you feel. |
+| `AndroidClient/.../InkFrontBuffer.kt` | Local ink through the display front buffer, with prediction. The low-latency path. |
+| `AndroidClient/.../InkOverlay.kt` | Classic-View fallback behind the `LocalInk` interface. |
 | `AndroidClient/.../VideoDecoder.kt` | Output drains on a dedicated thread. Read section 5. |
 
 ---
@@ -167,7 +168,27 @@ unbounded accumulating Path, both choked the UI thread badly enough that Omar
 read it as the connection dropping. **The correct fix is rasterising committed
 ink into an offscreen bitmap and blitting it — O(1) per frame — not replaying
 geometry.** Baseline to beat, measured in the good version: touch handler 23us,
-overlay draw 0.4ms.
+overlay draw 0.4ms. That fix has since landed, along with two things that go
+further — see the next entry.
+
+**The display path is not a floor, and part of the answer is perceptual.** This
+was my blind spot: having established the tablet runs at a vendor-locked 60Hz, I
+treated everything downstream of the decoder as fixed and stopped looking. It is
+not. A normal `View` waits for Choreographer vsync and then queues behind
+SurfaceFlinger's buffer chain — 30-50ms from event to photons regardless of how
+fast the draw code is. `androidx.graphics`'s `CanvasFrontBufferedRenderer`
+(`InkFrontBuffer.kt`) writes each stroke piece into the buffer the panel is
+scanning out right now, and the MatePad supports it; `InkOverlay.kt` remains as
+the classic-View fallback behind the shared `LocalInk` interface for devices
+that fail `isValid()` or predate API 29.
+
+Even at zero software cost, digitizer-to-glass is ~25-35ms of physics. Native
+stylus apps hide it by extrapolating the trajectory and drawing where the tip
+WILL be, and so do we now: EMA-smoothed velocity times a lead time, capped in
+pixels, snapping back to the true endpoint on ACTION_UP so a stroke never ends
+ahead of the pen. Tunable live without a rebuild via `Settings.Global`
+(`superclone_predict_ms`, `superclone_max_lead_px`, `superclone_ink_decay_ms`),
+which is the right shape for anything whose correct value is a matter of feel.
 
 **Wi-Fi matches or beats the USB cable here.** Same content, 25s each: tablet
 received 59.9–60.1 fps on Wi-Fi against 52.2–60.1 on USB, shorter receive queue,
@@ -176,6 +197,21 @@ Same cause: `adb install` never completes while the server is streaming through
 the same tunnel — it prints "Performing Streamed Install", hangs, and silently
 leaves the old APK running. **Stop the server before installing.** Several
 client changes appeared to do nothing for exactly this reason.
+
+**Two launchers pointing at different binaries is how "my change did nothing"
+happens.** `tools\Start-SuperClone.ps1` ran `x64\Debug` while the package ships
+Release. It is now a thin wrapper over the packaged script so there is one
+answer to "which exe is real". Related: the desktop shortcut must drive the
+launcher, not the bare exe — only the launcher can refresh the tablet APK, and
+only it knows to do that BEFORE the server saturates adb.
+
+**`Process.MainWindowHandle` lies for this process.** With the app window hidden
+to the tray, Windows reports the topmost `CompositionPin` instead, so anything
+posted there disappears into `DefWindowProc`. Find the window by class name.
+(And in PowerShell, `FindWindow` with a bare `$null` title marshals as an empty
+string and matches only untitled windows — use `[NullString]::Value`.) The
+server now accepts `WM_APP+2` as a polite quit, which is what the launcher uses
+instead of `Stop-Process -Force`.
 
 **Two Win32 paint traps, both of which this code hit.** Creating a GDI brush
 inside a paint handler leaks one object per paint — at two paints a second that
@@ -216,16 +252,15 @@ their own installer tool.
 ## 6. Open work
 
 1. **Fresco's own brush smoothing has never been tested with it disabled.**
-   Asked five times, never confirmed. Costs thirty seconds and no code. If it is
-   on, it is deliberate trailing that is not ours, and on the numbers in section
-   4 it is plausibly the largest single thing left.
-2. **The ink overlay's fade.** See section 5 for the shape the fix must take —
-   rasterise, do not replay geometry. Two attempts that ignored this regressed
-   badly enough to look like a dropped connection.
-3. **Connection selector in the window** (auto / USB / Wi-Fi). Automatic picks
+   Asked five times, never confirmed. Costs thirty seconds and no code.
+2. **Connection selector in the window** (auto / USB / Wi-Fi). Automatic picks
    correctly today, so this is convenience.
-4. **The Ugreen hub does not pass data** — no `VID_12D1` device appears when the
+3. **The Ugreen hub does not pass data** — no `VID_12D1` device appears when the
    tablet is connected through it. Direct cable works; Wi-Fi works better.
+
+Done since this was first written: the ink overlay now rasterises into aging
+scratch layers, renders through the display front buffer, and predicts ahead of
+the tip. See section 5.
 
 ---
 
