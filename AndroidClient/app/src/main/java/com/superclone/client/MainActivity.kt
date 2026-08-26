@@ -328,7 +328,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // end you feel. Live-tunable so this can be dialled in by drawing rather
     // than by rebuilding:
     //   adb shell settings put global superclone_pressure_gamma 0.55
-    private var pressureGamma = 0.7f
+    private var pressureGamma = 1.0f
     private var rawMin = 1f
     private var rawMax = 0f
     private var pressureSamples = 0
@@ -457,8 +457,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 surfaceView.requestUnbufferedDispatch(ev)
                 pressureGamma = runCatching {
                     android.provider.Settings.Global.getFloat(
-                        contentResolver, "superclone_pressure_gamma", 0.7f)
-                }.getOrDefault(0.7f)
+                        contentResolver, "superclone_pressure_gamma", 1.0f)
+                }.getOrDefault(1.0f)
                 val range = ev.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, ev.source)
                 pressureScale = if (range != null && range.max > 0.05f) 1f / range.max else 1f
                 // Pressure diagnosis: raw vs mapped vs device range. If raw
