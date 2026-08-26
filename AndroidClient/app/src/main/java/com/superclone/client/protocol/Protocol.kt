@@ -17,6 +17,7 @@ object Protocol {
     const val MSG_HELLO_ACK = 0x02
     const val MSG_REJECT = 0x03
     const val MSG_VIDEO_FRAME = 0x10
+    const val MSG_SELECT_DISPLAY = 0x12
     const val MSG_INPUT_EVENT = 0x20
     const val MSG_INPUT_BATCH = 0x21
     const val MSG_PING = 0x30
@@ -38,6 +39,13 @@ object Protocol {
     const val CODEC_AVC = 1
     const val CODEC_HEVC = 2
     const val ROLE_CLIENT = 1
+
+    private const val MIN_VIDEO_DIMENSION = 16
+    private const val MAX_VIDEO_DIMENSION = 8192
+
+    fun isValidVideoSize(width: Int, height: Int): Boolean =
+        width in MIN_VIDEO_DIMENSION..MAX_VIDEO_DIMENSION &&
+            height in MIN_VIDEO_DIMENSION..MAX_VIDEO_DIMENSION
 }
 
 /** One normalized pen/touch sample as represented on the wire. */

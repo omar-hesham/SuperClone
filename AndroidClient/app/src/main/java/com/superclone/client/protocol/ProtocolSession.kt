@@ -106,8 +106,11 @@ class ProtocolSession(
 
             negotiatedCodec = payload[2].toInt() and 0xFF
             negotiatedFps = payload[3].toInt() and 0xFF
-            negotiatedWidth = readShort(payload, 4)
-            negotiatedHeight = readShort(payload, 6)
+            val streamWidth = readShort(payload, 4)
+            val streamHeight = readShort(payload, 6)
+            if (!Protocol.isValidVideoSize(streamWidth, streamHeight)) return false
+            negotiatedWidth = streamWidth
+            negotiatedHeight = streamHeight
             heartbeatMs = readShort(payload, 8).toLong()
             deadMs = readShort(payload, 10).toLong()
 
@@ -154,6 +157,12 @@ class ProtocolSession(
         val critical = samples.any { isCritical(it.action) }
         enqueueInput(buildFrame(Protocol.MSG_INPUT_BATCH, 0, 0, payload), critical)
         recordInputMessage(samples.size)
+    }
+
+    fun sendDisplaySelection(target: Int) {
+        require(target in 0..2) { "invalid display target" }
+        enqueueControl(buildFrame(Protocol.MSG_SELECT_DISPLAY, 0, 0,
+            byteArrayOf(target.toByte())))
     }
 
     fun awaitClosed() {

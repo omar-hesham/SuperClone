@@ -22,6 +22,14 @@ using namespace superclone;
 
 static std::atomic<bool> g_Running = true;
 
+static const char* DisplayTargetLabel(int target) {
+    switch (target) {
+    case 1: return "Screen 1";
+    case 2: return "Screen 2";
+    default: return "Drawing display";
+    }
+}
+
 // 15 Mbit/s was tuned for 1080p. The native tablet mode is 2456x1600 - nearly
 // double the pixels - and keeping the old figure starved it, which shows up as
 // mush plus dropped frames rather than as a lower number.
@@ -167,23 +175,37 @@ int main(int argc, char* argv[]) {
         Status().quality.store(encodeScale >= 0.999 ? 0 : (encodeScale >= 0.70 ? 1 : 2));
     }
     if (!displayFromFlag) {
-        // A remembered index can outlive the monitor it referred to - Omar's
-        // virtual display was DISPLAY24 before a reboot and DISPLAY8 after.
-        // A stale choice must degrade to "find the virtual display", never to
-        // a failed capture and test-pattern mode.
-        const int saved = Status().displayChoice.load();
-        const int available = int(CaptureManager::DescribeOutputs().size());
-        if (saved >= 0 && saved < available) {
-            displayIndex = UINT(saved);
-            displayAutoVirtual = false;
-        } else if (saved >= 0) {
-            std::cout << "[settings] saved display " << saved
-                      << " no longer exists - using the virtual display" << std::endl;
-            Status().displayChoice.store(-1);
+        // A remembered physical ordinal can outlive the monitor it referred
+        // to. A stale Screen 1/2 choice degrades to the auto-resolved drawing
+        // display instead of capturing an arbitrary renumbered output.
+        const int saved = Status().displayTarget.load();
+        if (saved > 0) {
+            const int resolved = CaptureManager::FindPhysicalDisplayIndex(UINT(saved - 1));
+            if (resolved >= 0) {
+                displayIndex = UINT(resolved);
+                displayAutoVirtual = false;
+            } else {
+                std::cout << "[settings] saved " << DisplayTargetLabel(saved)
+                          << " no longer exists - using the drawing display" << std::endl;
+                Status().displayTarget.store(0);
+                settings::Save();
+            }
         }
     } else {
-        Status().displayChoice.store(displayAutoVirtual ? -1 : int(displayIndex));
+        int target = 0;
+        if (!displayAutoVirtual) {
+            for (int candidate = 1; candidate <= 2; ++candidate) {
+                const int physical = CaptureManager::FindPhysicalDisplayIndex(UINT(candidate - 1));
+                if (physical >= 0 && UINT(physical) == displayIndex) {
+                    target = candidate;
+                    break;
+                }
+            }
+        }
+        Status().displayTarget.store(target);
     }
+    Status().SetText(&Status().showingTarget,
+                     DisplayTargetLabel(Status().displayTarget.load()));
 
     std::cout << "Available displays:" << std::endl;
     CaptureManager::ListOutputs();
@@ -330,6 +352,11 @@ int main(int argc, char* argv[]) {
                               << " p=" << ev.pressure << " (#" << n << ")" << std::endl;
                 }
             },
+            [](uint8_t target) {
+                Status().displayTarget.store(int(target));
+                Status().applyRequested.store(true);
+                std::cout << "[display] tablet requested " << DisplayTargetLabel(target) << std::endl;
+            },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
             })) {
@@ -392,14 +419,27 @@ int main(int argc, char* argv[]) {
             case 2:  encodeScale = 0.60; break;
             default: encodeScale = 1.00; break;
             }
-            const int want = Status().displayChoice.load();
-            if (want >= 0) { displayIndex = UINT(want); displayAutoVirtual = false; }
-            else           { displayAutoVirtual = true; }
+            int want = Status().displayTarget.load();
+            if (want > 0) {
+                const int resolved = CaptureManager::FindPhysicalDisplayIndex(UINT(want - 1));
+                if (resolved >= 0) {
+                    displayIndex = UINT(resolved);
+                    displayAutoVirtual = false;
+                } else {
+                    std::cout << "[display] " << DisplayTargetLabel(want)
+                              << " is unavailable - using the drawing display" << std::endl;
+                    want = 0;
+                    Status().displayTarget.store(0);
+                    displayAutoVirtual = true;
+                }
+            } else {
+                displayAutoVirtual = true;
+            }
             settingsChanged = capturePipeline;
             settings::Save();
             std::cout << "[settings] applying: quality=" << Status().quality.load()
                       << " mode=" << Status().mode.load()
-                      << " display=" << want << std::endl;
+                      << " displayTarget=" << want << std::endl;
         }
 
         if (!testPattern && capturePipeline && (settingsChanged || captureMgr.OutputLost())) {
@@ -412,7 +452,7 @@ int main(int argc, char* argv[]) {
                       << (settingsChanged ? "" : " disappeared - waiting for it to return")
                       << std::endl;
             encoder.Cleanup();
-            captureMgr.Cleanup();   // keeps DeviceName() for the re-acquire pass
+            captureMgr.Cleanup();
             capturePipeline = false;
             pendingDirty = false;
             // A user-driven rebuild is immediate; only a genuinely lost display
@@ -424,25 +464,34 @@ int main(int argc, char* argv[]) {
             auto nowHp = std::chrono::steady_clock::now();
             if (nowHp >= captureRetryAt) {
                 captureRetryAt = nowHp + std::chrono::seconds(2);
-                // 1) Preferred: the monitor we were capturing, by stable
-                //    device name (indices renumber on topology changes).
-                // An explicit display choice outranks the remembered name; that
-                // is the difference between recovering a lost monitor and being
-                // told to capture a different one.
-                const int chosen = Status().displayChoice.load();
+                // Resolve the logical choice again on every recovery pass.
+                // DXGI indices renumber with topology changes; Screen 1/2 are
+                // physical ordinals in ListOutputs order, while target 0 finds
+                // the virtual drawing output afresh.
+                int chosen = Status().displayTarget.load();
                 bool back = false;
-                if (!displayAutoVirtual && chosen >= 0) {
-                    back = captureMgr.Initialize(UINT(chosen));
+                if (chosen > 0) {
+                    const int physical = CaptureManager::FindPhysicalDisplayIndex(UINT(chosen - 1));
+                    if (physical >= 0) {
+                        displayIndex = UINT(physical);
+                        displayAutoVirtual = false;
+                        back = captureMgr.Initialize(displayIndex);
+                    } else {
+                        std::cout << "[display] " << DisplayTargetLabel(chosen)
+                                  << " disappeared - using the drawing display" << std::endl;
+                        chosen = 0;
+                        Status().displayTarget.store(0);
+                        displayAutoVirtual = true;
+                        settings::Save();
+                    }
                 }
-                if (!back) {
-                    const std::wstring want = captureMgr.DeviceName();
-                    back = !want.empty() && captureMgr.InitializeByName(want);
-                }
-                // 2) Fallback (auto-virtual only): maybe the adapter re-created
-                //    its monitor under a new \\.\DISPLAYn name - re-scan.
-                if (!back && displayAutoVirtual) {
+                if (!back && chosen == 0) {
+                    displayAutoVirtual = true;
                     const int vi = CaptureManager::FindVirtualDisplayIndex(nullptr);
-                    back = vi >= 0 && captureMgr.Initialize(UINT(vi));
+                    if (vi >= 0) {
+                        displayIndex = UINT(vi);
+                        back = captureMgr.Initialize(displayIndex);
+                    }
                 }
                 if (back) {
                     char devName[64]{};
@@ -466,6 +515,11 @@ int main(int argc, char* argv[]) {
                         connectionMgr.UpdateStreamSize(uint16_t(captureMgr.Width()),
                                                        uint16_t(captureMgr.Height()));
                         connectionMgr.RequestKeyframe();
+                        Status().width.store(captureMgr.Width());
+                        Status().height.store(captureMgr.Height());
+                        Status().SetText(&Status().displayName, devName);
+                        Status().SetText(&Status().showingTarget,
+                                         DisplayTargetLabel(Status().displayTarget.load()));
                         std::cout << "[extend] display " << devName << " is back ("
                                   << captureMgr.Width() << "x" << captureMgr.Height()
                                   << " at " << captureMgr.OriginX() << "," << captureMgr.OriginY()

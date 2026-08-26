@@ -44,10 +44,7 @@ void Load() {
             const int n = std::stoi(val);
             if (key == "quality")      Status().quality.store(ClampInt(n, 0, 2));
             else if (key == "mode")    Status().mode.store(ClampInt(n, 0, 1));
-            // -1 means auto-virtual; anything else is a display index and is
-            // validated later by the capture attempt, not here - the monitor
-            // list can legitimately change between runs.
-            else if (key == "display") Status().displayChoice.store(n < 0 ? -1 : n);
+            else if (key == "displayTarget") Status().displayTarget.store(ClampInt(n, 0, 2));
         } catch (...) {
             // A hand-edited or truncated file should not stop the program
             // starting; the compiled-in default is always a safe answer.
@@ -61,8 +58,8 @@ void Save() {
     std::ofstream out(path, std::ios::trunc);
     if (!out) return;
     out << "quality=" << Status().quality.load() << "\n"
-        << "mode="    << Status().mode.load()    << "\n"
-        << "display=" << Status().displayChoice.load() << "\n";
+        << "mode="          << Status().mode.load()          << "\n"
+        << "displayTarget=" << Status().displayTarget.load() << "\n";
 }
 
 } // namespace settings

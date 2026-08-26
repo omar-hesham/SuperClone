@@ -133,6 +133,9 @@ void DrawStatus(HWND hwnd, HDC dc) {
                s.width.load(), s.height.load());
     line(L"Display", buf);
 
+    const std::string showing = s.GetText(&s.showingTarget);
+    line(L"Showing", showing.empty() ? L"-" : Widen(showing));
+
     const std::string enc = s.GetText(&s.encoderName);
     line(L"Encoder", enc.empty() ? L"-" : Widen(enc));
 
@@ -185,30 +188,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_Display = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
                        24, 322, 400, 200, kIdDisplay);
-        // Extend versus clone is the same mechanism underneath - which output we
-        // capture - but nobody thinks of it that way, so label it the way Windows
-        // does. Item 0 is the virtual display we create; the rest are real
-        // monitors, and streaming one of those IS mirroring it.
-        SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Extend  -  new third display"));
-        for (const std::string& d : CaptureManager::DescribeOutputs()) {
-            SendMessageW(g_Display, CB_ADDSTRING, 0,
-                         LPARAM((L"Clone  -  " + Widen(d)).c_str()));
-        }
+        SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Drawing display"));
+        SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 1"));
+        SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 2"));
 
         // Show what was actually loaded, not the compiled-in default. A window
         // that always opens on "Drawing / Sharp" while the pipeline runs
         // something else is worse than no window at all.
         const int savedMode = Status().mode.load();
         const int savedQuality = Status().quality.load();
-        const int savedDisplay = Status().displayChoice.load();
+        const int savedTarget = Status().displayTarget.load();
         CheckRadioButton(hwnd, kIdModeDraw, kIdModeView,
                          savedMode == 1 ? kIdModeView : kIdModeDraw);
         CheckRadioButton(hwnd, kIdQSharp, kIdQSmooth,
                          savedQuality == 1 ? kIdQBalanced
                          : (savedQuality == 2 ? kIdQSmooth : kIdQSharp));
-        const LRESULT items = SendMessageW(g_Display, CB_GETCOUNT, 0, 0);
-        const LRESULT wanted = savedDisplay < 0 ? 0 : savedDisplay + 1;
-        SendMessageW(g_Display, CB_SETCURSEL, WPARAM(wanted < items ? wanted : 0), 0);
+        SendMessageW(g_Display, CB_SETCURSEL, WPARAM(savedTarget), 0);
         (void)draw; (void)sharp;
 
         g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
@@ -232,10 +227,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Status().quality.store(id == kIdQSharp ? 0 : (id == kIdQBalanced ? 1 : 2));
             Status().applyRequested.store(true);
         } else if (id == kIdDisplay && HIWORD(wp) == CBN_SELCHANGE) {
-            // Item 0 is "automatic"; the rest line up with the indices
-            // DescribeOutputs and --display N both use.
             const LRESULT sel = SendMessageW(g_Display, CB_GETCURSEL, 0, 0);
-            Status().displayChoice.store(sel <= 0 ? -1 : int(sel) - 1);
+            Status().displayTarget.store(sel >= 0 && sel <= 2 ? int(sel) : 0);
             Status().applyRequested.store(true);
         } else if (id == kIdHide) {
             ShowWindow(hwnd, SW_HIDE);
@@ -270,6 +263,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT live{ 0, 0, 470, 186 };
         InvalidateRect(hwnd, &live, FALSE);
         StatusBoard& s = Status();
+        const int target = s.displayTarget.load();
+        if (SendMessageW(g_Display, CB_GETCURSEL, 0, 0) != target) {
+            SendMessageW(g_Display, CB_SETCURSEL, WPARAM(target), 0);
+        }
         wchar_t tip[128];
         if (!s.clientConnected.load()) wcscpy_s(tip, L"SuperClone - waiting for the tablet");
         else if (s.pauseRequested.load()) wcscpy_s(tip, L"SuperClone - paused");

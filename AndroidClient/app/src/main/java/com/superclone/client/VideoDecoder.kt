@@ -13,6 +13,7 @@ class VideoDecoder(
     private val width: Int,
     private val height: Int,
     private val codec: Int = Protocol.CODEC_AVC,
+    private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
 ) {
     // The server chooses the codec and says so in HELLO_ACK. This machine has an
     // unused Intel HEVC encoder, and the only way to know whether it is actually
@@ -42,6 +43,10 @@ class VideoDecoder(
                     // codec from buffering frames it could render now.
                     format.setInteger(MediaFormat.KEY_PRIORITY, 0)
                     format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                    // The stream can switch live between the 1920x1080 physical
+                    // screens and the 2456x1600 drawing display.
+                    format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(width, 2456))
+                    format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(height, 1600))
                 }
                 if (attempt == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -161,6 +166,21 @@ class VideoDecoder(
                 codec.dequeueOutputBuffer(info, 10_000)
             } catch (e: IllegalStateException) {
                 return   // codec torn down under us
+            }
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val format = codec.outputFormat
+                val outputWidth = if (format.containsKey("crop-left") &&
+                    format.containsKey("crop-right")) {
+                    format.getInteger("crop-right") - format.getInteger("crop-left") + 1
+                } else format.getInteger(MediaFormat.KEY_WIDTH)
+                val outputHeight = if (format.containsKey("crop-top") &&
+                    format.containsKey("crop-bottom")) {
+                    format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
+                } else format.getInteger(MediaFormat.KEY_HEIGHT)
+                if (Protocol.isValidVideoSize(outputWidth, outputHeight)) {
+                    onVideoSizeChanged(outputWidth, outputHeight)
+                }
+                continue
             }
             if (index < 0) continue
 

@@ -129,7 +129,7 @@ bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_
     return true;
 }
 
-void ProtocolSession::Start(InputCallback onInput, ClosedCallback onClosed) {
+void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay, ClosedCallback onClosed) {
     bool alreadyClosed = false;
     {
         std::lock_guard<std::mutex> lock(m_CloseMutex);
@@ -137,6 +137,7 @@ void ProtocolSession::Start(InputCallback onInput, ClosedCallback onClosed) {
             alreadyClosed = true; // Close() ran before callbacks existed
         } else {
             m_OnInput = std::move(onInput);
+            m_OnDisplay = std::move(onDisplay);
             m_OnClosed = std::move(onClosed);
             m_Started = true;
         }
@@ -241,6 +242,13 @@ void ProtocolSession::ReaderLoop() {
         m_LastRxTick = GetTickCount64();
 
         switch (header.type) {
+        case MSG_SELECT_DISPLAY:
+            if (payload.size() != 1 || payload[0] > 2) {
+                closeReason = "malformed display selection";
+                goto done;
+            }
+            if (m_OnDisplay) m_OnDisplay(payload[0]);
+            break;
         case MSG_INPUT_EVENT: {
             if (payload.size() != INPUT_PAYLOAD_SIZE) {
                 closeReason = "malformed input event";

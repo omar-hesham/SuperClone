@@ -137,6 +137,39 @@ int CaptureManager::FindVirtualDisplayIndex(std::wstring* adapterNameOut) {
     return result;
 }
 
+int CaptureManager::FindPhysicalDisplayIndex(UINT physicalOrdinal) {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return -1;
+
+    int result = -1;
+    UINT physicalSeen = 0;
+    std::vector<std::wstring> seenNames;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT a = 0; result < 0 && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        DXGI_ADAPTER_DESC1 ad{};
+        const bool virtualAdapter = SUCCEEDED(adapter->GetDesc1(&ad)) &&
+                                    AdapterIsVirtual(ad.Description);
+        IDXGIOutput* output = nullptr;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+            DXGI_OUTPUT_DESC desc{};
+            output->GetDesc(&desc);
+            output->Release();
+            if (!desc.AttachedToDesktop) continue;
+            if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
+            seenNames.emplace_back(desc.DeviceName);
+
+            const bool isVirtual = virtualAdapter || OutputIsVirtualMonitor(desc.DeviceName);
+            if (!isVirtual && physicalSeen++ == physicalOrdinal) {
+                result = int(seenNames.size()) - 1;
+                break;
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return result;
+}
+
 bool CaptureManager::OutputExists(const WCHAR* targetName) {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return false;

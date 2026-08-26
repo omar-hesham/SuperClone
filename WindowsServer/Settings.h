@@ -6,7 +6,7 @@
 // so the package folder stays something you can delete and rebuild without
 // losing preferences, and so it works if this ever lands in Program Files.
 //
-// Deliberately not a config system: four values, plain key=value, no parser to
+// Deliberately not a config system: three values, plain key=value, no parser to
 // go wrong. Anything richer can come when there is something richer to store.
 namespace settings {
 

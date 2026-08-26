@@ -37,6 +37,9 @@ public:
     // (Amyuni usbmmIdd, spacedesk, SuperDisplay, IddCx-class, ...), or -1 when
     // only physical monitors are attached. Optionally reports the adapter name.
     static int FindVirtualDisplayIndex(std::wstring* adapterNameOut = nullptr);
+    // Returns the global display index of physical screen ordinal (0 = Screen
+    // 1), using the exact ListOutputs enumeration and skipping virtual outputs.
+    static int FindPhysicalDisplayIndex(UINT physicalOrdinal);
     // Same enumeration and the same indices ListOutputs prints, as strings the
     // settings UI can put in a dropdown. One source of truth for what index N is.
     static std::vector<std::string> DescribeOutputs();

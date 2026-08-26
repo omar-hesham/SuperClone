@@ -23,6 +23,7 @@ enum MsgType : uint8_t {
     MSG_HELLO_ACK   = 0x02,
     MSG_REJECT      = 0x03,
     MSG_VIDEO_FRAME = 0x10,
+    MSG_SELECT_DISPLAY = 0x12,
     MSG_INPUT_EVENT = 0x20,
     MSG_INPUT_BATCH = 0x21,
     MSG_PING        = 0x30,
@@ -96,6 +97,7 @@ bool RecvFrame(SOCKET s, FrameHeader& header, std::vector<uint8_t>& payload);
 class ProtocolSession : public std::enable_shared_from_this<ProtocolSession> {
 public:
     using InputCallback  = std::function<void(const InputEvent&)>;
+    using DisplayCallback = std::function<void(uint8_t target)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 
     ProtocolSession(SOCKET socket, TransportKind kind);
@@ -104,7 +106,7 @@ public:
     // Server side: expects HELLO, answers HELLO_ACK (or REJECT). 5s deadline.
     bool RunServerHandshake(uint16_t width, uint16_t height, uint8_t fps);
 
-    void Start(InputCallback onInput, ClosedCallback onClosed);
+    void Start(InputCallback onInput, DisplayCallback onDisplay, ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
@@ -125,6 +127,7 @@ private:
     std::atomic<uint64_t> m_LastRxTick{ 0 };
     std::atomic<uint32_t> m_VideoSeq{ 0 };
     InputCallback m_OnInput;
+    DisplayCallback m_OnDisplay;
     ClosedCallback m_OnClosed;
     std::mutex m_CloseMutex;
 };

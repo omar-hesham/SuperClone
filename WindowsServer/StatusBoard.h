@@ -31,7 +31,9 @@ struct StatusBoard {
     // already uses instead of inventing a second one.
     std::atomic<int>  quality{ 0 };        // 0 sharp, 1 balanced, 2 smooth
     std::atomic<int>  mode{ 0 };           // 0 drawing (bits to spare), 1 viewing
-    std::atomic<int>  displayChoice{ -1 }; // -1 auto-virtual, else a display index
+    // Logical target shared by the Windows UI and tablet protocol:
+    // 0 drawing/auto-virtual, 1 first physical output, 2 second physical output.
+    std::atomic<int>  displayTarget{ 0 };
     std::atomic<bool> applyRequested{ false };
 
     void SetText(std::string* slot, const std::string& v) {
@@ -45,6 +47,7 @@ struct StatusBoard {
 
     std::string transport;      // "USB" / "Wi-Fi" / ""
     std::string displayName;    // "\\.\DISPLAY24"
+    std::string showingTarget;  // "Drawing display" / "Screen 1" / "Screen 2"
     std::string encoderName;    // "Intel Quick Sync"
     std::string note;           // whatever the user most needs to read right now
 

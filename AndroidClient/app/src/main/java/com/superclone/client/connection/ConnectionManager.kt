@@ -53,6 +53,10 @@ class ConnectionManager(
         session?.takeIf { it.isAlive }?.sendInputBatch(samples)
     }
 
+    fun sendDisplaySelection(target: Int) {
+        session?.takeIf { it.isAlive }?.sendDisplaySelection(target)
+    }
+
     private fun loop() {
         var backoffIdx = 0
         while (running.get()) {

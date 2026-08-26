@@ -5,8 +5,11 @@ import android.app.AlertDialog
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.text.InputType
 import android.view.Gravity
@@ -18,6 +21,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.superclone.client.connection.ConnectionManager
@@ -33,6 +37,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusText: TextView
+    private lateinit var displayButton: TextView
+    private lateinit var displayMenu: LinearLayout
+    private val overlayHandler = Handler(Looper.getMainLooper())
+    private val hideDisplayMenu = Runnable { displayMenu.visibility = View.GONE }
     // Local pen feedback. Front-buffered when the device supports it (the
     // whole point: skip the vsync wait and the triple-buffer queue a normal
     // View pays - that queue is the trailing dot under the pen tip), classic
@@ -58,7 +66,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         prefs = getSharedPreferences("superclone", MODE_PRIVATE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         surfaceView = SurfaceView(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -102,6 +110,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         root.addView(statusText, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER))
+        addDisplaySelector(root)
 
         setContentView(root)
         enterImmersiveMode()
@@ -243,7 +252,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (!surfaceActive) return
                         val decoder = videoDecoder ?: VideoDecoder(
                             surfaceView.holder.surface, negotiatedWidth, negotiatedHeight,
-                            negotiatedCodec)
+                            negotiatedCodec) { width, height ->
+                                negotiatedWidth = width
+                                negotiatedHeight = height
+                                runOnUiThread { applyAspectRatio(width, height) }
+                            }
                             .also { it.start(); videoDecoder = it }
                         decoder.decodeFrame(payload, flags and Protocol.FLAG_VIDEO_CONFIG != 0)
                     }
@@ -267,6 +280,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         super.onDestroy()
+        overlayHandler.removeCallbacks(hideDisplayMenu)
         inkFrontBuffer?.release()
         teardownExecutor.shutdown()
     }
@@ -539,6 +553,74 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             statusText.visibility = if (visible) View.VISIBLE else View.GONE
         }
     }
+
+    private fun addDisplaySelector(root: FrameLayout) {
+        val labels = arrayOf("Drawing", "Screen 1", "Screen 2")
+        val selected = prefs.getInt("display_target", 0).coerceIn(0, 2)
+        val selector = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            elevation = dp(16).toFloat()
+        }
+
+        displayButton = selectorText("${labels[selected]}  ▾", compact = true).apply {
+            contentDescription = "Choose display"
+            setOnClickListener {
+                val opening = displayMenu.visibility != View.VISIBLE
+                displayMenu.visibility = if (opening) View.VISIBLE else View.GONE
+                overlayHandler.removeCallbacks(hideDisplayMenu)
+                if (opening) overlayHandler.postDelayed(hideDisplayMenu, 4_000)
+            }
+        }
+        selector.addView(displayButton)
+
+        displayMenu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = roundedBackground(Color.argb(220, 16, 18, 22), 12f)
+        }
+        labels.forEachIndexed { target, label ->
+            val option = selectorText(label, compact = false).apply {
+                setOnClickListener {
+                    prefs.edit().putInt("display_target", target).apply()
+                    displayButton.text = "$label  ▾"
+                    connectionManager?.sendDisplaySelection(target)
+                    overlayHandler.removeCallbacks(hideDisplayMenu)
+                    displayMenu.visibility = View.GONE
+                }
+            }
+            displayMenu.addView(option, LinearLayout.LayoutParams(dp(150), dp(48)))
+        }
+        selector.addView(displayMenu)
+
+        val layout = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END,
+        ).apply { setMargins(0, dp(24), dp(24), 0) }
+        root.addView(selector, layout)
+    }
+
+    private fun selectorText(label: String, compact: Boolean) = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        textSize = if (compact) 14f else 16f
+        gravity = Gravity.CENTER
+        setPadding(dp(14), 0, dp(14), 0)
+        minHeight = dp(44)
+        background = roundedBackground(Color.argb(205, 28, 31, 37), 10f)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun roundedBackground(color: Int, radiusDp: Float) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp.toInt()).toFloat()
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun showWifiDialog() {
         val field = EditText(this).apply {

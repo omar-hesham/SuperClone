@@ -27,9 +27,11 @@ public:
     };
 
     using InputCallback = std::function<void(const InputEvent&)>;
+    using DisplayCallback = std::function<void(uint8_t target)>;
     using StateCallback = std::function<void(const std::string& message)>;
 
-    bool Start(const Config& config, InputCallback onInput, StateCallback onState);
+    bool Start(const Config& config, InputCallback onInput,
+               DisplayCallback onDisplay, StateCallback onState);
     void Stop();
 
     uint16_t UsbPort() const { return m_UsbPort; }
@@ -53,6 +55,7 @@ private:
     Config m_Config;
     std::mutex m_ConfigMutex;   // guards width/height (updated on display hot-plug)
     InputCallback m_OnInput;
+    DisplayCallback m_OnDisplay;
     StateCallback m_OnState;
 
     SOCKET m_UsbListen = INVALID_SOCKET;

@@ -32,9 +32,11 @@ SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, ui
     return s;
 }
 
-bool ConnectionManager::Start(const Config& config, InputCallback onInput, StateCallback onState) {
+bool ConnectionManager::Start(const Config& config, InputCallback onInput,
+                              DisplayCallback onDisplay, StateCallback onState) {
     m_Config = config;
     m_OnInput = std::move(onInput);
+    m_OnDisplay = std::move(onDisplay);
     m_OnState = std::move(onState);
 
     // USB listener: loopback only. Preferred port first, dynamic on conflict.
@@ -155,6 +157,7 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
     }
     session->Start(
         [this](const InputEvent& ev) { if (m_OnInput) m_OnInput(ev); },
+        [this](uint8_t target) { if (m_OnDisplay) m_OnDisplay(target); },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
 
     Status().SetText(&Status().transport, kindName);
