@@ -37,6 +37,43 @@ pressure correct, both USB and Wi-Fi paths functional.
 **`main` only moves after Omar has tested.** Section 7 explains why that rule
 exists and what it cost to learn.
 
+### Added on dev, 2026-08-26 evening (awaiting Omar's acceptance)
+
+- **Display selection from the tablet.** A selector on the tablet (top-right,
+  "Drawing ▾") and the same dropdown in the Windows dashboard choose what the
+  tablet shows: the drawing display, Screen 1, or Screen 2. New protocol
+  message `MSG_SELECT_DISPLAY` (0x12, one byte, both validators changed
+  atomically — old exe + new APK will kill the session, ship together). The
+  choice persists as `displayTarget` in settings.ini. Physical screens are
+  letterboxed 16:9 inside the panel; pen maps through the video rect and lands
+  on whichever screen is shown (four-corner calibrated). Implemented by Codex
+  from a brief, reviewed and exercised live: Drawing→1→2→Drawing, encoder
+  following 2456x1600@80M ↔ 1920x1080@50M. One unexplained reconnect occurred
+  minutes after the first-ever switch, recovered instantly, never recurred.
+- **Launcher hardened**: BLOCK-rule-aware firewall self-heal in one elevated
+  fire-and-forget child, APK versionCode check before installing, 5s cable
+  wait with Wi-Fi fallback, single-instance server reuse.
+- **Wire pressure default now truly linear** (MainActivity gamma 0.7→1.0);
+  the device override was already 1.0, so feel is unchanged — this de-mines
+  fresh installs.
+- **The x fork was judged, not merged.** Its reverse-direction R0 stack fails
+  review hard (decoder never reaches the displayed texture, reverse frames
+  ride the pen queue, no foreground service). Verdicts and salvage list:
+  `docs/research/findings-fork-*.md`. Reverse work restarts from the gated
+  plan in `findings-plan-review-*.md`, not from that code.
+
+### Operational incident, same evening (no code involved)
+
+Connecting a real external monitor scrambled the display topology: Windows
+fell into Duplicate (`1|2`), and the virtual display's mode dropped to
+1640x1068 — the tablet then letterboxed a 16:9 stream from a stale server
+instance that had also been squatting port 8081 through an inherited adb
+socket handle. Fix: Win+P → Extend (Omar), `ChangeDisplaySettingsEx` back to
+2456x1600@60 (scripted), `adb kill-server` + server restart to free 8081.
+Three foreign virtual-display drivers (spacedesk, SuperDisplay, USB Mobile
+Monitor) remain installed and are prime suspects for the scramble; Omar has
+not yet decided disable/uninstall/keep.
+
 ### Known and accepted
 
 - **A `+` crosshair follows the pointer on the tablet.** It is the Windows
