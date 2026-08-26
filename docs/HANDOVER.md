@@ -283,7 +283,33 @@ the tip. See section 5.
 
 ---
 
-## 7. How to work on this
+## 7. Branching, and the rule that produced it
+
+`main` holds a state Omar has drawn on and confirmed works. **Work happens on
+`dev` or a topic branch; `main` only moves after he has tested.** Tag
+`known-good-2026-08-26` marks the last such state.
+
+The rule exists because three changes went in together - a GPU readback per
+pen-down, cursor suppression in the same path, and a driver-level cursor plane -
+and every pen touch then dropped the connection. Reverting all three fixed it
+and told us nothing about which one was wrong.
+
+Two things to carry from that:
+
+- **One change at a time in the pen path, tested with the pen before the next
+  one.** This path is where every regression in this project has landed.
+- **Test the thing that actually broke.** A 45-second stability run looked
+  perfectly clean and meant nothing, because it watched video with nobody
+  drawing - and drawing was the trigger.
+
+Driver changes have their own trap: **Windows silently declines a driver whose
+`DriverVer` is not strictly newer.** It reports success and keeps running the
+old binary. Bump the version on every driver change, including a revert, or the
+revert will not install either.
+
+---
+
+## 8. How to work on this
 
 - **Measure, do not argue.** Every real win came from an A/B on the hardware,
   and every confident guess that skipped one was wrong — including two of mine
