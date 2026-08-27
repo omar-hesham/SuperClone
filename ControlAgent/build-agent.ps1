@@ -64,12 +64,18 @@ $buildDir   = Join-Path $PSScriptRoot "build"
 if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force }
 New-Item -ItemType Directory -Path $classesDir -Force | Out-Null
 
-& javac -source 1.8 -target 1.8 -bootclasspath "$androidJar" -d "$classesDir" `
-    (Join-Path $srcDir "com\superclone\control\Injector.java")
+$srcFiles = @(
+    (Join-Path $srcDir "com\superclone\control\InjectorCore.java"),
+    (Join-Path $srcDir "com\superclone\control\Injector.java"),
+    (Join-Path $srcDir "com\superclone\control\Server.java")
+)
+& javac -source 1.8 -target 1.8 -bootclasspath "$androidJar" -d "$classesDir" $srcFiles
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # --- Dexify ---------------------------------------------------------------
-$classFiles = Join-Path $classesDir "com\superclone\control\*.class"
+# d8 does not glob - expand the wildcard to an explicit file list, or it treats
+# the literal "*.class" as a path and dies on the space in the repo path.
+$classFiles = Get-ChildItem (Join-Path $classesDir "com\superclone\control\*.class") | ForEach-Object { $_.FullName }
 & "$d8" --output "$buildDir" $classFiles
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -81,4 +87,6 @@ if (-not (Test-Path $dexPath)) {
 
 Write-Host "=================================================="
 Write-Host "DEX BUILT: $dexPath"
+Write-Host "  - Injector   (standalone tap test: Injector tap <x> <y>)"
+Write-Host "  - Server     (K1 socket agent:       Server server <sock> <w> <h>)"
 Write-Host "=================================================="
