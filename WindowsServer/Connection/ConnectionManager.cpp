@@ -186,6 +186,16 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
     }
     if (!m_Running.load()) return; // server began shutting down mid-handshake
 
+    // Manual selector: a disabled transport is refused before it can touch the
+    // active session. Deliberately silent - the tablet retries every few seconds
+    // while probing, and this would otherwise spam the log.
+    const int policy = m_TransportPolicy.load();
+    if ((policy == 1 && kind == TransportKind::Wifi) ||
+        (policy == 2 && kind == TransportKind::Usb)) {
+        session->SendReject(REJECT_BUSY);
+        return;
+    }
+
     Admission admission;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
@@ -279,6 +289,28 @@ void ConnectionManager::UpdateStreamSize(uint16_t width, uint16_t height) {
     std::lock_guard<std::mutex> lock(m_ConfigMutex);
     m_Config.width = width;
     m_Config.height = height;
+}
+
+void ConnectionManager::SetTransportPolicy(int policy) {
+    m_TransportPolicy.store(policy);
+    // Evict any live session the new policy forbids. The client's retry loop
+    // then walks its transport list again and lands on an allowed one.
+    std::vector<std::shared_ptr<ProtocolSession>> evict;
+    {
+        std::lock_guard<std::mutex> lock(m_SessionMutex);
+        for (auto& entry : m_Sessions) {
+            auto consider = [&](std::shared_ptr<ProtocolSession>& session) {
+                if (!session || !session->IsAlive()) return;
+                const bool forbidden =
+                    (policy == 1 && session->Kind() == TransportKind::Wifi) ||
+                    (policy == 2 && session->Kind() == TransportKind::Usb);
+                if (forbidden) evict.push_back(session);
+            };
+            consider(entry.second.forward);
+            consider(entry.second.reverse);
+        }
+    }
+    for (const auto& session : evict) session->Close("transport policy changed");
 }
 
 bool ConnectionManager::SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags) {

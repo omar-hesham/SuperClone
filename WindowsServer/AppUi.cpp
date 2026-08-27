@@ -33,6 +33,9 @@ constexpr int kIdQSharp = 120;
 constexpr int kIdQBalanced = 121;
 constexpr int kIdQSmooth = 122;
 constexpr int kIdDisplay = 130;
+constexpr int kIdConnAuto = 140;
+constexpr int kIdConnUsb = 141;
+constexpr int kIdConnWifi = 142;
 constexpr int kMenuShow = 201;
 constexpr int kMenuPause = 202;
 constexpr int kMenuQuit = 203;
@@ -148,15 +151,16 @@ void DrawStatus(HWND hwnd, HDC dc) {
     line(L"Live", buf);
 
     SetTextColor(dc, RGB(120, 128, 140));
-    TextOutW(dc, 24, 190, L"MODE", 4);
-    TextOutW(dc, 24, 244, L"QUALITY", 7);
-    TextOutW(dc, 24, 298, L"WHAT THE TABLET SHOWS", 21);
+    TextOutW(dc, 24, 190, L"TRANSPORT", 9);
+    TextOutW(dc, 24, 244, L"MODE", 4);
+    TextOutW(dc, 24, 298, L"QUALITY", 7);
+    TextOutW(dc, 24, 352, L"WHAT THE TABLET SHOWS", 21);
 
     const std::string note = s.GetText(&s.note);
     if (!note.empty()) {
         SetTextColor(dc, RGB(150, 158, 172));
         const std::wstring w = Widen(note);
-        TextOutW(dc, 24, 416, w.c_str(), int(w.size()));
+        TextOutW(dc, 24, 470, w.c_str(), int(w.size()));
     }
 }
 
@@ -175,19 +179,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
+        // Manual transport selector. Auto keeps the historical rule (USB
+        // outranks Wi-Fi); the two forced modes refuse and evict the other
+        // side via ConnectionManager::SetTransportPolicy. Labeled "Transport"
+        // (not "Connection") to avoid clashing with the live status line.
+        HWND connAuto = mk(L"BUTTON", L"Auto", BS_AUTORADIOBUTTON | WS_GROUP,
+                           24, 214, 80, 24, kIdConnAuto);
+        mk(L"BUTTON", L"USB", BS_AUTORADIOBUTTON, 108, 214, 70, 24, kIdConnUsb);
+        mk(L"BUTTON", L"Wi-Fi", BS_AUTORADIOBUTTON, 182, 214, 90, 24, kIdConnWifi);
+
         // Mode first, because it is the one that changes how the thing FEELS.
         // WS_GROUP starts each radio set; without it all six behave as one.
         HWND draw = mk(L"BUTTON", L"Drawing", BS_AUTORADIOBUTTON | WS_GROUP,
-                       24, 214, 100, 24, kIdModeDraw);
-        mk(L"BUTTON", L"Viewing", BS_AUTORADIOBUTTON, 132, 214, 100, 24, kIdModeView);
+                       24, 268, 100, 24, kIdModeDraw);
+        mk(L"BUTTON", L"Viewing", BS_AUTORADIOBUTTON, 132, 268, 100, 24, kIdModeView);
 
         HWND sharp = mk(L"BUTTON", L"Sharp", BS_AUTORADIOBUTTON | WS_GROUP,
-                        24, 268, 84, 24, kIdQSharp);
-        mk(L"BUTTON", L"Balanced", BS_AUTORADIOBUTTON, 112, 268, 100, 24, kIdQBalanced);
-        mk(L"BUTTON", L"Smooth", BS_AUTORADIOBUTTON, 216, 268, 90, 24, kIdQSmooth);
+                        24, 322, 84, 24, kIdQSharp);
+        mk(L"BUTTON", L"Balanced", BS_AUTORADIOBUTTON, 112, 322, 100, 24, kIdQBalanced);
+        mk(L"BUTTON", L"Smooth", BS_AUTORADIOBUTTON, 216, 322, 90, 24, kIdQSmooth);
 
         g_Display = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                       24, 322, 400, 200, kIdDisplay);
+                       24, 376, 400, 200, kIdDisplay);
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Drawing display"));
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 1"));
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 2"));
@@ -198,17 +211,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int savedMode = Status().mode.load();
         const int savedQuality = Status().quality.load();
         const int savedTarget = Status().displayTarget.load();
+        const int savedTransport = Status().transportPolicy.load();
+        CheckRadioButton(hwnd, kIdConnAuto, kIdConnWifi,
+                         savedTransport == 1 ? kIdConnUsb
+                         : (savedTransport == 2 ? kIdConnWifi : kIdConnAuto));
         CheckRadioButton(hwnd, kIdModeDraw, kIdModeView,
                          savedMode == 1 ? kIdModeView : kIdModeDraw);
         CheckRadioButton(hwnd, kIdQSharp, kIdQSmooth,
                          savedQuality == 1 ? kIdQBalanced
                          : (savedQuality == 2 ? kIdQSmooth : kIdQSharp));
         SendMessageW(g_Display, CB_SETCURSEL, WPARAM(savedTarget), 0);
-        (void)draw; (void)sharp;
+        (void)draw; (void)sharp; (void)connAuto;
 
         g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
-                     24, 372, 160, 32, kIdPause);
-        mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 372, 130, 32, kIdHide);
+                     24, 426, 160, 32, kIdPause);
+        mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 426, 130, 32, kIdHide);
         AddTray(hwnd);
         SetTimer(hwnd, kTimerId, 500, nullptr);
         return 0;
@@ -229,6 +246,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == kIdDisplay && HIWORD(wp) == CBN_SELCHANGE) {
             const LRESULT sel = SendMessageW(g_Display, CB_GETCURSEL, 0, 0);
             Status().displayTarget.store(sel >= 0 && sel <= 2 ? int(sel) : 0);
+            Status().applyRequested.store(true);
+        } else if (id == kIdConnAuto || id == kIdConnUsb || id == kIdConnWifi) {
+            // Applied live by Main.cpp's policy watcher (no encoder rebuild),
+            // and persisted like every other choice via applyRequested.
+            Status().transportPolicy.store(id == kIdConnAuto ? 0
+                                          : (id == kIdConnUsb ? 1 : 2));
             Status().applyRequested.store(true);
         } else if (id == kIdHide) {
             ShowWindow(hwnd, SW_HIDE);
@@ -344,7 +367,7 @@ void AppUi::ThreadMain() {
     HWND hwnd = CreateWindowExW(
         0, kClass, L"SuperClone",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 470, 490,
+        CW_USEDEFAULT, CW_USEDEFAULT, 470, 544,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) { m_Stop.store(true); return; }
 

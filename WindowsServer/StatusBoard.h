@@ -34,6 +34,11 @@ struct StatusBoard {
     // Logical target shared by the Windows UI and tablet protocol:
     // 0 drawing/auto-virtual, 1 first physical output, 2 second physical output.
     std::atomic<int>  displayTarget{ 0 };
+    // Which transport may serve sessions: 0 Auto (USB outranks Wi-Fi, the
+    // historical rule), 1 USB only, 2 Wi-Fi only. Applied live by
+    // ConnectionManager::SetTransportPolicy - no encoder rebuild involved -
+    // and persisted by Settings as "transport".
+    std::atomic<int>  transportPolicy{ 0 };
     std::atomic<bool> applyRequested{ false };
 
     void SetText(std::string* slot, const std::string& v) {

@@ -50,6 +50,10 @@ public:
     // the captured monitor came back with a different resolution). The active
     // session keeps its originally negotiated size until it reconnects.
     void UpdateStreamSize(uint16_t width, uint16_t height);
+    // 0 Auto (USB outranks Wi-Fi), 1 USB only, 2 Wi-Fi only. Enforced on new
+    // admissions immediately; a running session of the now-forbidden kind is
+    // closed so the client's retry lands on the allowed transport.
+    void SetTransportPolicy(int policy);
     bool SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
 
@@ -95,6 +99,7 @@ private:
     std::mutex m_SessionMutex;
     std::map<DeviceId, RoleSlots> m_Sessions;
     std::atomic<bool> m_NeedKeyframe{ false };
+    std::atomic<int>  m_TransportPolicy{ 0 };  // 0 Auto, 1 USB only, 2 Wi-Fi only
     std::atomic<bool> m_Running{ false };
     std::atomic<int> m_PendingHandshakes{ 0 }; // detached HandleAccepted threads in flight
 };

@@ -460,6 +460,12 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
+    // Manual transport selector: push the loaded/persisted choice into the
+    // connection layer once, then follow the StatusBoard every loop pass - a
+    // window click lands here within one pass, no encoder rebuild involved.
+    int appliedTransportPolicy = Status().transportPolicy.load();
+    connectionMgr.SetTransportPolicy(appliedTransportPolicy);
+
     AdbTransportManager adbMgr;
     if (noUsb) {
         std::cout << "[adb] --no-usb: not installing a reverse tunnel; "
@@ -549,6 +555,17 @@ int main(int argc, char* argv[]) {
         // ask for the same one and let the re-acquire pass pick up the new values.
         bool settingsChanged = false;
         if (Status().applyRequested.exchange(false)) {
+            // Manual transport selector follows the window within one loop pass.
+            // Applied live (no encoder rebuild); the rest of this block persists it.
+            const int wantPolicy = Status().transportPolicy.load();
+            if (wantPolicy != appliedTransportPolicy) {
+                appliedTransportPolicy = wantPolicy;
+                connectionMgr.SetTransportPolicy(appliedTransportPolicy);
+                std::cout << "[settings] transport policy = "
+                          << (appliedTransportPolicy == 1 ? "USB only"
+                              : appliedTransportPolicy == 2 ? "Wi-Fi only" : "auto")
+                          << std::endl;
+            }
             switch (Status().quality.load()) {
             case 1:  encodeScale = 0.75; break;
             case 2:  encodeScale = 0.60; break;
