@@ -395,6 +395,9 @@ int main(int argc, char* argv[]) {
     if (!reverseSinkReady) {
         std::cerr << "[reverse] receiver/renderer could not start" << std::endl;
     }
+    reverseSink.SetIdrRequester([&connectionMgr] {
+        connectionMgr.SendReverseControl(0x10, "");
+    });
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
     if (capturePipeline) {

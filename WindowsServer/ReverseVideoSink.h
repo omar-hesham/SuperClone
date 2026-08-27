@@ -1,11 +1,14 @@
 #pragma once
 
+#include "Protocol.h"
 #include "ReverseRenderer.h"
 #include "ReverseVideoReceiver.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +39,7 @@ public:
     void SetSessionConnected(bool connected, const std::string& reason = "Tablet disconnected");
     void SetForbiddenMonitor(const std::wstring& deviceName);
     ReverseSinkStats Stats() const;
+    void SetIdrRequester(std::function<void()> fn);
 
 private:
     struct AccessUnit {
@@ -44,6 +48,10 @@ private:
         std::vector<uint8_t> data;
     };
     void WorkerLoop();
+    void RequestIdr();
+    static bool IsResumeBoundary(uint8_t flags) {
+        return (flags & (FLAG_VIDEO_CONFIG | FLAG_VIDEO_KEYFRAME)) != 0;
+    }
 
     static constexpr size_t MAX_QUEUED_AUS = 4;
     mutable std::mutex m_Mutex;
@@ -55,6 +63,7 @@ private:
     bool m_InitOk = false;
     bool m_Connected = false;
     bool m_StateChanged = false;
+    bool m_WaitingForIdr = true;
     std::string m_DisconnectReason = "Tablet disconnected";
     std::wstring m_ForbiddenMonitor;
     ReverseRenderer m_Renderer;
@@ -62,6 +71,10 @@ private:
     std::atomic<uint64_t> m_Enqueued{ 0 };
     std::atomic<uint64_t> m_Dropped{ 0 };
     std::atomic<uint64_t> m_PresentationErrors{ 0 };
+    uint32_t m_LastFedSequence = 0;
+    uint64_t m_LastDecoderErrors = 0;
+    std::function<void()> m_RequestIdr;
+    std::chrono::steady_clock::time_point m_LastIdrRequest{};
 };
 
 } // namespace superclone

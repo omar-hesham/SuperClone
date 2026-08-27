@@ -95,6 +95,23 @@ void ReverseVideoSink::SetForbiddenMonitor(const std::wstring& deviceName) {
     m_Renderer.SetForbiddenMonitor(deviceName);
 }
 
+void ReverseVideoSink::SetIdrRequester(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_RequestIdr = std::move(fn);
+}
+
+void ReverseVideoSink::RequestIdr() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_LastIdrRequest < std::chrono::milliseconds(300)) return;
+    std::function<void()> requester;
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        requester = m_RequestIdr;
+        m_LastIdrRequest = now;
+    }
+    if (requester) requester();
+}
+
 ReverseSinkStats ReverseVideoSink::Stats() const {
     ReverseSinkStats stats;
     stats.enqueued = m_Enqueued.load();
@@ -142,10 +159,12 @@ void ReverseVideoSink::WorkerLoop() {
         return;
     }
 
-    bool displayedConnected = false;
+        bool displayedConnected = false;
     while (true) {
         AccessUnit unit;
         bool haveUnit = false;
+        bool needFlush = false;
+        bool needRequestIdr = false;
         bool connected = false;
         bool stateChanged = false;
         std::string disconnectReason;
@@ -159,20 +178,82 @@ void ReverseVideoSink::WorkerLoop() {
             stateChanged = m_StateChanged;
             disconnectReason = m_DisconnectReason;
             m_StateChanged = false;
+
+            // A decoder error means the current reference chain is broken: stop
+            // feeding, flush, and ask the tablet for a fresh IDR.
+            const uint64_t decErr = m_Receiver.DecoderErrors();
+            if (decErr > m_LastDecoderErrors) {
+                m_LastDecoderErrors = decErr;
+                m_WaitingForIdr = true;
+                needFlush = true;
+                needRequestIdr = true;
+            }
+
             if (!m_Queue.empty()) {
-                // Consume the newest complete AU on backlog. Preserve an older
-                // config+IDR only when it is the decoder's required bootstrap.
-                if (m_Queue.size() > 1 && (m_Queue.front().flags & FLAG_VIDEO_CONFIG) == 0) {
-                    m_Dropped += m_Queue.size() - 1;
-                    unit = std::move(m_Queue.back());
-                    m_Queue.clear();
+                // When we're waiting for a resume boundary (the decoder has no
+                // decodable state), never forward a frame that skipped over
+                // dropped dependencies - find the NEWEST boundary and feed only
+                // that, discarding everything older.
+                if (m_WaitingForIdr) {
+                    size_t newestBoundary = ~size_t(0);
+                    for (size_t i = 0; i < m_Queue.size(); ++i) {
+                        if (IsResumeBoundary(m_Queue[i].flags)) newestBoundary = i;
+                    }
+                    if (newestBoundary != ~size_t(0)) {
+                        m_Dropped += newestBoundary;
+                        for (size_t i = 0; i < newestBoundary; ++i) m_Queue.pop_front();
+                        unit = std::move(m_Queue.front());
+                        m_Queue.pop_front();
+                        haveUnit = true;
+                        m_WaitingForIdr = false;
+                    } else {
+                        // Nothing decodable in the queue - drop it all and ask
+                        // for an IDR. The waiting flag stays set.
+                        m_Dropped += m_Queue.size();
+                        m_Queue.clear();
+                        needFlush = true;
+                        needRequestIdr = true;
+                    }
+                } else if (m_Queue.size() == MAX_QUEUED_AUS) {
+                    // Genuinely backlogged. We may only skip forward to a resume
+                    // boundary if one exists; otherwise the whole backlog is
+                    // undecodable, so drop it, wait, and request an IDR.
+                    size_t newestBoundary = ~size_t(0);
+                    for (size_t i = 0; i < m_Queue.size(); ++i) {
+                        if (IsResumeBoundary(m_Queue[i].flags)) newestBoundary = i;
+                    }
+                    if (newestBoundary != ~size_t(0)) {
+                        m_Dropped += newestBoundary;
+                        for (size_t i = 0; i < newestBoundary; ++i) m_Queue.pop_front();
+                        unit = std::move(m_Queue.front());
+                        m_Queue.pop_front();
+                        haveUnit = true;
+                    } else {
+                        m_Dropped += m_Queue.size();
+                        m_Queue.clear();
+                        m_WaitingForIdr = true;
+                        needFlush = true;
+                        needRequestIdr = true;
+                    }
                 } else {
+                    // Normal ordered feed while the chain is intact.
                     unit = std::move(m_Queue.front());
                     m_Queue.pop_front();
+                    haveUnit = true;
+                    // A sequence jump means packets were lost and this frame's
+                    // references are gone - do not forward it; wait for an IDR.
+                    if (!IsResumeBoundary(unit.flags) && m_LastFedSequence != 0 &&
+                            unit.sequence != m_LastFedSequence + 1) {
+                        haveUnit = false;
+                        m_WaitingForIdr = true;
+                        needFlush = true;
+                        needRequestIdr = true;
+                    }
                 }
-                haveUnit = true;
             }
         }
+        if (needFlush) m_Receiver.Flush();
+        if (needRequestIdr) RequestIdr();
         if (stateChanged && !connected) {
             m_Renderer.ShowDisconnected(disconnectReason);
             displayedConnected = false;
@@ -182,6 +263,7 @@ void ReverseVideoSink::WorkerLoop() {
                 unit.data.data(), unit.data.size(),
                 (unit.flags & FLAG_VIDEO_CONFIG) != 0,
                 unit.sequence);
+            m_LastFedSequence = unit.sequence;
             displayedConnected = true;
         } else {
             m_Receiver.Pump();
