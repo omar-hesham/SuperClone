@@ -26,6 +26,7 @@ enum MsgType : uint8_t {
     MSG_VIDEO_FRAME = 0x10,
     MSG_REV_VIDEO_FRAME = 0x11,
     MSG_SELECT_DISPLAY = 0x12,
+    MSG_REV_CONTROL = 0x13,
     MSG_INPUT_EVENT = 0x20,
     MSG_INPUT_BATCH = 0x21,
     MSG_PING        = 0x30,
@@ -42,6 +43,11 @@ extern uint8_t g_ServerCodec;
 
 constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS and contains an IDR
 constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
+
+constexpr uint8_t REV_STOP_PROJECTION_REVOKED = 1;
+constexpr uint8_t REV_STOP_USER               = 2;
+constexpr uint8_t REV_STOP_ACTIVITY           = 3;
+constexpr uint8_t REV_STOP_CAPTURE_ERROR      = 4;
 
 // REJECT reasons
 constexpr uint8_t REJECT_VERSION_MISMATCH = 1;
@@ -111,6 +117,7 @@ public:
     using DisplayCallback = std::function<void(uint8_t target)>;
     using ReverseVideoCallback = std::function<void(uint8_t flags, uint32_t seq,
                                                      const uint8_t* data, size_t len)>;
+    using ReverseControlCallback = std::function<void(uint8_t reason, const std::string& detail)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 
     ProtocolSession(SOCKET socket, TransportKind kind);
@@ -123,7 +130,8 @@ public:
                             const PairingToken& pairingToken);
 
     void Start(InputCallback onInput, DisplayCallback onDisplay,
-               ReverseVideoCallback onReverseVideo, ClosedCallback onClosed);
+               ReverseVideoCallback onReverseVideo, ReverseControlCallback onReverseControl,
+               ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
@@ -152,6 +160,7 @@ private:
     InputCallback m_OnInput;
     DisplayCallback m_OnDisplay;
     ReverseVideoCallback m_OnReverseVideo;
+    ReverseControlCallback m_OnReverseControl;
     ClosedCallback m_OnClosed;
     std::mutex m_CloseMutex;
 };

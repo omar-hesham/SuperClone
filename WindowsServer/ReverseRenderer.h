@@ -1,0 +1,66 @@
+#pragma once
+
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+
+namespace superclone {
+
+// Owned and called only by the reverse worker thread. It intentionally owns a
+// dedicated D3D11 device so reverse decode/present cannot contend with Desktop
+// Duplication or the latency-sensitive forward encoder context.
+class ReverseRenderer {
+public:
+    ReverseRenderer() = default;
+    ~ReverseRenderer();
+
+    bool Initialize(HINSTANCE instance, const std::wstring& forbiddenMonitor);
+    void Shutdown();
+    void PumpMessages();
+    bool PresentNv12(ID3D11Texture2D* texture, UINT subresource, UINT sourceWidth, UINT sourceHeight);
+    void ShowDisconnected(const std::string& reason);
+    void SetForbiddenMonitor(const std::wstring& deviceName);
+
+    ID3D11Device* Device() const { return m_Device; }
+    ID3D11DeviceContext* Context() const { return m_Context; }
+    uint64_t PresentedFrames() const { return m_Presented.load(); }
+
+private:
+    static constexpr UINT WM_CHECK_MONITOR = WM_APP + 0x51;
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    bool CreateDeviceAndSwapChain();
+    bool RecreateBackBuffer();
+    bool EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight);
+    void Resize(UINT width, UINT height);
+    void MoveOffForbiddenMonitor();
+
+    HINSTANCE m_Instance = nullptr;
+    HWND m_Window = nullptr;
+    ID3D11Device* m_Device = nullptr;
+    ID3D11DeviceContext* m_Context = nullptr;
+    IDXGISwapChain* m_SwapChain = nullptr;
+    ID3D11Texture2D* m_BackBuffer = nullptr;
+    ID3D11RenderTargetView* m_RenderTarget = nullptr;
+    ID3D11VideoDevice* m_VideoDevice = nullptr;
+    ID3D11VideoContext* m_VideoContext = nullptr;
+    ID3D11VideoProcessorEnumerator* m_VideoEnum = nullptr;
+    ID3D11VideoProcessor* m_VideoProcessor = nullptr;
+    UINT m_ClientWidth = 0;
+    UINT m_ClientHeight = 0;
+    UINT m_SourceWidth = 0;
+    UINT m_SourceHeight = 0;
+    bool m_Visible = false;
+    bool m_Disconnected = false;
+    bool m_Moving = false;
+    std::string m_DisconnectReason = "Tablet disconnected";
+    std::mutex m_MonitorMutex;
+    std::wstring m_ForbiddenMonitor;
+    std::atomic<uint64_t> m_Presented{ 0 };
+};
+
+} // namespace superclone

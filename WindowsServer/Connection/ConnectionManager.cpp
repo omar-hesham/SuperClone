@@ -36,7 +36,7 @@ SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, ui
 
 bool ConnectionManager::Start(const Config& config, InputCallback onInput,
                               DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
-                              StateCallback onState) {
+                              ReverseControlCallback onReverseControl, StateCallback onState) {
     const PairingToken token = settings::PairingToken();
     if (std::all_of(token.begin(), token.end(), [](uint8_t byte) { return byte == 0; })) {
         if (onState) onState("FATAL: could not create pairing token");
@@ -46,6 +46,7 @@ bool ConnectionManager::Start(const Config& config, InputCallback onInput,
     m_OnInput = std::move(onInput);
     m_OnDisplay = std::move(onDisplay);
     m_OnReverseVideo = std::move(onReverseVideo);
+    m_OnReverseControl = std::move(onReverseControl);
     m_OnState = std::move(onState);
 
     // USB listener: loopback only. Preferred port first, dynamic on conflict.
@@ -171,6 +172,9 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
         [this](uint8_t target) { if (m_OnDisplay) m_OnDisplay(target); },
         [this](uint8_t flags, uint32_t seq, const uint8_t* data, size_t len) {
             if (m_OnReverseVideo) m_OnReverseVideo(flags, seq, data, len);
+        },
+        [this](uint8_t reason, const std::string& detail) {
+            if (m_OnReverseControl) m_OnReverseControl(reason, detail);
         },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
 

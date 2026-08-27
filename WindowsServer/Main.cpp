@@ -10,6 +10,7 @@
 #include "Encoder.h"
 #include "Protocol.h"
 #include "ProtocolGate.h"
+#include "ReverseVideoSink.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
 #include "AppUi.h"
@@ -159,6 +160,9 @@ int main(int argc, char* argv[]) {
             return 0;
         }
     }
+    // The end-to-end reverse gate owns a synthetic 1280x720 source and must not
+    // depend on Desktop Duplication or an installed virtual display.
+    if (testReverseSink) testPattern = true;
 
     std::cout << "SuperClone Server starting..." << (testPattern ? " [test-pattern mode]" : "") << std::endl;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
@@ -328,7 +332,6 @@ int main(int argc, char* argv[]) {
             testPattern = true;
         }
     }
-
     // The sandbox identity cannot use Desktop Duplication (E_ACCESSDENIED).
     // The hidden gate still exercises the production encoder with a real D3D
     // texture instead of silently degrading its percentile evidence to a raw
@@ -384,6 +387,14 @@ int main(int argc, char* argv[]) {
 
     ConnectionManager connectionMgr;
     ProtocolGate reverseGate;
+    ReverseVideoSink reverseSink;
+    const std::wstring forbiddenReverseMonitor =
+        (!testPattern && capturePipeline && Status().displayTarget.load() == 0)
+            ? captureMgr.DeviceName() : L"";
+    const bool reverseSinkReady = reverseSink.Start(forbiddenReverseMonitor);
+    if (!reverseSinkReady) {
+        std::cerr << "[reverse] receiver/renderer could not start" << std::endl;
+    }
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
     if (capturePipeline) {
@@ -431,10 +442,13 @@ int main(int argc, char* argv[]) {
                 Status().applyRequested.store(true);
                 std::cout << "[display] tablet requested " << DisplayTargetLabel(target) << std::endl;
             },
-            [&reverseGate](uint8_t, uint32_t, const uint8_t*, size_t len) {
-                // Reverse decode belongs to the later receiver step. The
-                // foundation callback only updates lock-free gate counters.
+            [&reverseGate, &reverseSink](uint8_t flags, uint32_t seq,
+                                         const uint8_t* data, size_t len) {
                 reverseGate.RecordReverseFrame(len);
+                reverseSink.Enqueue(flags, seq, data, len);
+            },
+            [&reverseSink](uint8_t reason, const std::string& detail) {
+                reverseSink.OnControl(reason, detail);
             },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
@@ -472,7 +486,17 @@ int main(int argc, char* argv[]) {
     if (testReverseSink) {
         std::cout << "[reverse-gate] starting loopback gate for " << reverseTestSeconds
                   << "s on USB listener " << connectionMgr.UsbPort() << std::endl;
-        if (!reverseGate.Start(connectionMgr.UsbPort(), reverseTestSeconds)) {
+        if (!reverseSinkReady || !testEncoderPipeline || !reverseGate.Start(
+                connectionMgr.UsbPort(), reverseTestSeconds,
+                [&reverseSink] {
+                    const ReverseSinkStats sink = reverseSink.Stats();
+                    ReverseGateSinkStats gate;
+                    gate.decoded = sink.decoded;
+                    gate.presented = sink.presented;
+                    gate.decoderErrors = sink.decoderErrors;
+                    gate.presentationErrors = sink.presentationErrors;
+                    return gate;
+                })) {
             std::cerr << "[reverse-gate-final] FAIL could not start" << std::endl;
             g_Running = false;
         }
@@ -499,8 +523,16 @@ int main(int argc, char* argv[]) {
     std::vector<uint64_t> testStatEncodeSamplesUs;
     auto testStatWindowStart = std::chrono::steady_clock::now();
     auto captureRetryAt = std::chrono::steady_clock::now();  // hot-plug re-acquire pacing
+    bool reverseSessionWasConnected = false;
 
     while (g_Running) {
+        const bool reverseConnected = connectionMgr.HasReverseSession();
+        if (reverseConnected != reverseSessionWasConnected) {
+            reverseSink.SetSessionConnected(
+                reverseConnected,
+                reverseConnected ? "" : "Reverse session disconnected");
+            reverseSessionWasConnected = reverseConnected;
+        }
         if (testReverseSink && reverseGate.Finished()) {
             g_Running = false;
             continue;
@@ -621,6 +653,8 @@ int main(int argc, char* argv[]) {
                         Status().SetText(&Status().displayName, devName);
                         Status().SetText(&Status().showingTarget,
                                          DisplayTargetLabel(Status().displayTarget.load()));
+                        reverseSink.SetForbiddenMonitor(
+                            Status().displayTarget.load() == 0 ? captureMgr.DeviceName() : L"");
                         std::cout << "[extend] display " << devName << " is back ("
                                   << captureMgr.Width() << "x" << captureMgr.Height()
                                   << " at " << captureMgr.OriginX() << "," << captureMgr.OriginY()
@@ -678,6 +712,7 @@ int main(int argc, char* argv[]) {
                     encodeFinished - encodeStarted).count());
                 testStatEncodeUs += encodeUs;
                 testStatEncodeSamplesUs.push_back(encodeUs);
+                if (testReverseSink) reverseGate.RecordForwardEncodeSample(encodeUs);
                 if (accepted && !encoded.empty()) {
                     const auto sendStarted = std::chrono::steady_clock::now();
                     const bool sent = connectionMgr.SendVideoFrame(
@@ -886,6 +921,8 @@ int main(int argc, char* argv[]) {
     adbMgr.Stop();          // removes only our own reverse mapping
     timeEndPeriod(1);
     connectionMgr.Stop();
+    reverseSink.SetSessionConnected(false, "Tablet disconnected");
+    reverseSink.Stop();
     injector.Shutdown();
     encoder.Cleanup();
     if (testEncodeTexture) testEncodeTexture->Release();

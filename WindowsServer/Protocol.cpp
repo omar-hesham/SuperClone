@@ -170,7 +170,9 @@ bool ProtocolSession::SendServerHelloAck(uint16_t width, uint16_t height, uint8_
 }
 
 void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay,
-                            ReverseVideoCallback onReverseVideo, ClosedCallback onClosed) {
+                            ReverseVideoCallback onReverseVideo,
+                            ReverseControlCallback onReverseControl,
+                            ClosedCallback onClosed) {
     bool alreadyClosed = false;
     {
         std::lock_guard<std::mutex> lock(m_CloseMutex);
@@ -180,6 +182,7 @@ void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay,
             m_OnInput = std::move(onInput);
             m_OnDisplay = std::move(onDisplay);
             m_OnReverseVideo = std::move(onReverseVideo);
+            m_OnReverseControl = std::move(onReverseControl);
             m_OnClosed = std::move(onClosed);
             m_Started = true;
         }
@@ -348,6 +351,19 @@ void ProtocolSession::ReaderLoop() {
             }
             if (m_OnReverseVideo) {
                 m_OnReverseVideo(header.flags, header.seq, payload.data(), payload.size());
+            }
+            break;
+        case MSG_REV_CONTROL:
+            if (m_Role != SessionRole::Reverse) {
+                closeReason = "reverse control on forward session";
+                goto done;
+            }
+            if (payload.empty()) {
+                closeReason = "malformed reverse control";
+                goto done;
+            }
+            if (m_OnReverseControl) {
+                m_OnReverseControl(payload[0], std::string(payload.begin() + 1, payload.end()));
             }
             break;
         case MSG_DISCONNECT:

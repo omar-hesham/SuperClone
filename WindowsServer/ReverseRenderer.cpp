@@ -1,0 +1,364 @@
+#include "ReverseRenderer.h"
+
+#include <algorithm>
+#include <iostream>
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+
+namespace superclone {
+namespace {
+
+template <typename T> void ReleaseCom(T*& value) {
+    if (value) { value->Release(); value = nullptr; }
+}
+
+} // namespace
+
+ReverseRenderer::~ReverseRenderer() {
+    Shutdown();
+}
+
+LRESULT CALLBACK ReverseRenderer::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    ReverseRenderer* self = reinterpret_cast<ReverseRenderer*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        auto create = reinterpret_cast<CREATESTRUCT*>(lParam);
+        self = reinterpret_cast<ReverseRenderer*>(create->lpCreateParams);
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self) self->m_Window = hwnd;
+    }
+    return self ? self->HandleMessage(message, wParam, lParam)
+                : DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+LRESULT ReverseRenderer::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) Resize(LOWORD(lParam), HIWORD(lParam));
+        return 0;
+    case WM_MOVE:
+    case WM_CHECK_MONITOR:
+        MoveOffForbiddenMonitor();
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(m_Window, SW_HIDE);
+        m_Visible = false;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(m_Window, &paint);
+        if (m_Disconnected) {
+            RECT client{};
+            GetClientRect(m_Window, &client);
+            HBRUSH background = CreateSolidBrush(RGB(18, 20, 24));
+            FillRect(dc, &client, background);
+            DeleteObject(background);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(224, 228, 235));
+            std::wstring messageText = L"Tablet disconnected";
+            if (!m_DisconnectReason.empty()) {
+                const int size = MultiByteToWideChar(CP_UTF8, 0, m_DisconnectReason.c_str(), -1, nullptr, 0);
+                if (size > 1) {
+                    std::wstring detail(size, L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, m_DisconnectReason.c_str(), -1, detail.data(), size);
+                    detail.resize(size - 1);
+                    messageText += L"\n" + detail;
+                }
+            }
+            DrawTextW(dc, messageText.c_str(), -1, &client,
+                      DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        EndPaint(m_Window, &paint);
+        return 0;
+    }
+    case WM_DESTROY:
+        m_Window = nullptr;
+        return 0;
+    default:
+        return DefWindowProc(m_Window, message, wParam, lParam);
+    }
+}
+
+bool ReverseRenderer::Initialize(HINSTANCE instance, const std::wstring& forbiddenMonitor) {
+    m_Instance = instance;
+    m_ForbiddenMonitor = forbiddenMonitor;
+    WNDCLASSEXW cls{};
+    cls.cbSize = sizeof(cls);
+    cls.style = CS_HREDRAW | CS_VREDRAW;
+    cls.lpfnWndProc = WndProc;
+    cls.hInstance = instance;
+    cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    cls.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    cls.lpszClassName = L"SuperCloneReverseTabletWindow";
+    if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+    RECT initial{ 0, 0, 960, 600 };
+    AdjustWindowRect(&initial, WS_OVERLAPPEDWINDOW, FALSE);
+    m_Window = CreateWindowExW(
+        0,
+        cls.lpszClassName,
+        L"SuperClone - Tablet",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        initial.right - initial.left,
+        initial.bottom - initial.top,
+        nullptr,
+        nullptr,
+        instance,
+        this);
+    if (!m_Window) return false;
+    MoveOffForbiddenMonitor();
+    if (!CreateDeviceAndSwapChain()) {
+        Shutdown();
+        return false;
+    }
+    std::cout << "[reverse-render] window/device ready (dedicated D3D11 device)" << std::endl;
+    return true;
+}
+
+bool ReverseRenderer::CreateDeviceAndSwapChain() {
+    const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL actual{};
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                   levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                   &m_Device, &actual, &m_Context);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                               levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                               &m_Device, &actual, &m_Context);
+    }
+    if (FAILED(hr)) return false;
+
+    ID3D11Multithread* multithread = nullptr;
+    if (SUCCEEDED(m_Context->QueryInterface(__uuidof(ID3D11Multithread),
+                                            reinterpret_cast<void**>(&multithread)))) {
+        multithread->SetMultithreadProtected(TRUE);
+        multithread->Release();
+    }
+    if (FAILED(m_Device->QueryInterface(__uuidof(ID3D11VideoDevice),
+                                        reinterpret_cast<void**>(&m_VideoDevice))) ||
+        FAILED(m_Context->QueryInterface(__uuidof(ID3D11VideoContext),
+                                         reinterpret_cast<void**>(&m_VideoContext)))) {
+        return false;
+    }
+
+    IDXGIDevice* dxgiDevice = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory* factory = nullptr;
+    if (SUCCEEDED(m_Device->QueryInterface(__uuidof(IDXGIDevice),
+                                           reinterpret_cast<void**>(&dxgiDevice)))) {
+        dxgiDevice->GetAdapter(&adapter);
+        if (adapter) adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory));
+    }
+    ReleaseCom(adapter);
+    ReleaseCom(dxgiDevice);
+    if (!factory) return false;
+
+    RECT client{};
+    GetClientRect(m_Window, &client);
+    m_ClientWidth = std::max<LONG>(1, client.right - client.left);
+    m_ClientHeight = std::max<LONG>(1, client.bottom - client.top);
+    DXGI_SWAP_CHAIN_DESC desc{};
+    desc.BufferCount = 2;
+    desc.BufferDesc.Width = m_ClientWidth;
+    desc.BufferDesc.Height = m_ClientHeight;
+    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.OutputWindow = m_Window;
+    desc.SampleDesc.Count = 1;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    desc.Windowed = TRUE;
+    hr = factory->CreateSwapChain(m_Device, &desc, &m_SwapChain);
+    factory->Release();
+    return SUCCEEDED(hr) && RecreateBackBuffer();
+}
+
+bool ReverseRenderer::RecreateBackBuffer() {
+    ReleaseCom(m_RenderTarget);
+    ReleaseCom(m_BackBuffer);
+    if (!m_SwapChain || FAILED(m_SwapChain->GetBuffer(
+            0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&m_BackBuffer)))) return false;
+    return SUCCEEDED(m_Device->CreateRenderTargetView(m_BackBuffer, nullptr, &m_RenderTarget));
+}
+
+void ReverseRenderer::Resize(UINT width, UINT height) {
+    if (!m_SwapChain || width == 0 || height == 0 ||
+        (width == m_ClientWidth && height == m_ClientHeight)) return;
+    ReleaseCom(m_VideoProcessor);
+    ReleaseCom(m_VideoEnum);
+    ReleaseCom(m_RenderTarget);
+    ReleaseCom(m_BackBuffer);
+    if (SUCCEEDED(m_SwapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
+        m_ClientWidth = width;
+        m_ClientHeight = height;
+        RecreateBackBuffer();
+    }
+}
+
+bool ReverseRenderer::EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight) {
+    if (m_VideoProcessor && m_SourceWidth == sourceWidth && m_SourceHeight == sourceHeight) return true;
+    ReleaseCom(m_VideoProcessor);
+    ReleaseCom(m_VideoEnum);
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    desc.InputWidth = sourceWidth;
+    desc.InputHeight = sourceHeight;
+    desc.OutputWidth = m_ClientWidth;
+    desc.OutputHeight = m_ClientHeight;
+    desc.InputFrameRate.Numerator = 30;
+    desc.InputFrameRate.Denominator = 1;
+    desc.OutputFrameRate.Numerator = 30;
+    desc.OutputFrameRate.Denominator = 1;
+    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    if (FAILED(m_VideoDevice->CreateVideoProcessorEnumerator(&desc, &m_VideoEnum)) ||
+        FAILED(m_VideoDevice->CreateVideoProcessor(m_VideoEnum, 0, &m_VideoProcessor))) return false;
+    m_SourceWidth = sourceWidth;
+    m_SourceHeight = sourceHeight;
+    return true;
+}
+
+bool ReverseRenderer::PresentNv12(
+        ID3D11Texture2D* texture, UINT subresource, UINT sourceWidth, UINT sourceHeight) {
+    if (!texture || !m_Window || !m_BackBuffer || sourceWidth == 0 || sourceHeight == 0 ||
+        !EnsureVideoProcessor(sourceWidth, sourceHeight)) return false;
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
+    inputDesc.FourCC = 0;
+    inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    inputDesc.Texture2D.MipSlice = 0;
+    inputDesc.Texture2D.ArraySlice = subresource;
+    ID3D11VideoProcessorInputView* inputView = nullptr;
+    HRESULT hr = m_VideoDevice->CreateVideoProcessorInputView(
+        texture, m_VideoEnum, &inputDesc, &inputView);
+    if (FAILED(hr)) return false;
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+    outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    outputDesc.Texture2D.MipSlice = 0;
+    ID3D11VideoProcessorOutputView* outputView = nullptr;
+    hr = m_VideoDevice->CreateVideoProcessorOutputView(
+        m_BackBuffer, m_VideoEnum, &outputDesc, &outputView);
+    if (FAILED(hr)) {
+        inputView->Release();
+        return false;
+    }
+
+    const float sourceAspect = float(sourceWidth) / float(sourceHeight);
+    const float targetAspect = float(m_ClientWidth) / float(m_ClientHeight);
+    RECT destination{};
+    if (sourceAspect > targetAspect) {
+        const LONG height = LONG(float(m_ClientWidth) / sourceAspect + 0.5f);
+        destination = { 0, (LONG(m_ClientHeight) - height) / 2,
+                        LONG(m_ClientWidth), (LONG(m_ClientHeight) + height) / 2 };
+    } else {
+        const LONG width = LONG(float(m_ClientHeight) * sourceAspect + 0.5f);
+        destination = { (LONG(m_ClientWidth) - width) / 2, 0,
+                        (LONG(m_ClientWidth) + width) / 2, LONG(m_ClientHeight) };
+    }
+    const RECT source{ 0, 0, LONG(sourceWidth), LONG(sourceHeight) };
+    const RECT target{ 0, 0, LONG(m_ClientWidth), LONG(m_ClientHeight) };
+    D3D11_VIDEO_COLOR background{};
+    background.RGBA.A = 1.0f;
+    m_VideoContext->VideoProcessorSetOutputBackgroundColor(m_VideoProcessor, FALSE, &background);
+    m_VideoContext->VideoProcessorSetOutputTargetRect(m_VideoProcessor, TRUE, &target);
+    m_VideoContext->VideoProcessorSetStreamSourceRect(m_VideoProcessor, 0, TRUE, &source);
+    m_VideoContext->VideoProcessorSetStreamDestRect(m_VideoProcessor, 0, TRUE, &destination);
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inputView;
+    hr = m_VideoContext->VideoProcessorBlt(m_VideoProcessor, outputView, 0, 1, &stream);
+    outputView->Release();
+    inputView->Release();
+    if (FAILED(hr) || FAILED(m_SwapChain->Present(1, 0))) return false;
+
+    m_Disconnected = false;
+    if (!m_Visible) {
+        ShowWindow(m_Window, SW_SHOWNORMAL);
+        UpdateWindow(m_Window);
+        MoveOffForbiddenMonitor();
+        m_Visible = true;
+    }
+    ++m_Presented;
+    return true;
+}
+
+void ReverseRenderer::ShowDisconnected(const std::string& reason) {
+    if (!m_Window || !m_Visible) return;
+    m_Disconnected = true;
+    m_DisconnectReason = reason.empty() ? "Tablet disconnected" : reason;
+    InvalidateRect(m_Window, nullptr, TRUE);
+    UpdateWindow(m_Window);
+}
+
+void ReverseRenderer::PumpMessages() {
+    MSG message{};
+    while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessage(&message);
+    }
+}
+
+void ReverseRenderer::SetForbiddenMonitor(const std::wstring& deviceName) {
+    {
+        std::lock_guard<std::mutex> lock(m_MonitorMutex);
+        m_ForbiddenMonitor = deviceName;
+    }
+    if (m_Window) PostMessage(m_Window, WM_CHECK_MONITOR, 0, 0);
+}
+
+void ReverseRenderer::MoveOffForbiddenMonitor() {
+    if (!m_Window || m_Moving) return;
+    std::wstring forbidden;
+    {
+        std::lock_guard<std::mutex> lock(m_MonitorMutex);
+        forbidden = m_ForbiddenMonitor;
+    }
+    if (forbidden.empty()) return;
+    HMONITOR current = MonitorFromWindow(m_Window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(current, &info) || _wcsicmp(info.szDevice, forbidden.c_str()) != 0) return;
+
+    POINT origin{ 0, 0 };
+    HMONITOR primary = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO primaryInfo{};
+    primaryInfo.cbSize = sizeof(primaryInfo);
+    if (!GetMonitorInfoW(primary, &primaryInfo)) return;
+    RECT windowRect{};
+    GetWindowRect(m_Window, &windowRect);
+    const int width = windowRect.right - windowRect.left;
+    const int height = windowRect.bottom - windowRect.top;
+    const int x = primaryInfo.rcWork.left +
+        std::max(0L, (primaryInfo.rcWork.right - primaryInfo.rcWork.left - width) / 2);
+    const int y = primaryInfo.rcWork.top +
+        std::max(0L, (primaryInfo.rcWork.bottom - primaryInfo.rcWork.top - height) / 2);
+    m_Moving = true;
+    SetWindowPos(m_Window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    m_Moving = false;
+    std::cout << "[reverse-render] feedback guard moved the tablet window to the primary monitor"
+              << std::endl;
+}
+
+void ReverseRenderer::Shutdown() {
+    ReleaseCom(m_VideoProcessor);
+    ReleaseCom(m_VideoEnum);
+    ReleaseCom(m_VideoContext);
+    ReleaseCom(m_VideoDevice);
+    ReleaseCom(m_RenderTarget);
+    ReleaseCom(m_BackBuffer);
+    ReleaseCom(m_SwapChain);
+    ReleaseCom(m_Context);
+    ReleaseCom(m_Device);
+    if (m_Window) {
+        DestroyWindow(m_Window);
+        m_Window = nullptr;
+    }
+    m_Visible = false;
+}
+
+} // namespace superclone

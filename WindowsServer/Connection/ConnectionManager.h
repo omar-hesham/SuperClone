@@ -30,11 +30,12 @@ public:
     using InputCallback = std::function<void(const InputEvent&)>;
     using DisplayCallback = std::function<void(uint8_t target)>;
     using ReverseVideoCallback = ProtocolSession::ReverseVideoCallback;
+    using ReverseControlCallback = ProtocolSession::ReverseControlCallback;
     using StateCallback = std::function<void(const std::string& message)>;
 
     bool Start(const Config& config, InputCallback onInput,
                DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
-               StateCallback onState);
+               ReverseControlCallback onReverseControl, StateCallback onState);
     void Stop();
 
     uint16_t UsbPort() const { return m_UsbPort; }
@@ -76,6 +77,7 @@ private:
     InputCallback m_OnInput;
     DisplayCallback m_OnDisplay;
     ReverseVideoCallback m_OnReverseVideo;
+    ReverseControlCallback m_OnReverseControl;
     StateCallback m_OnState;
 
     SOCKET m_UsbListen = INVALID_SOCKET;
