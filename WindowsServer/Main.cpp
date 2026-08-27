@@ -453,6 +453,13 @@ int main(int argc, char* argv[]) {
             [&reverseSink](uint8_t reason, const std::string& detail) {
                 reverseSink.OnControl(reason, detail);
             },
+            [](uint8_t state) {
+                Status().mirrorState.store(state ? 1 : 0);
+                Status().SetText(&Status().note,
+                                 state ? "Tablet mirroring to PC" : "Mirror stopped");
+                std::cout << "[mirror] status " << (state ? "capturing" : "stopped")
+                          << std::endl;
+            },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
             })) {
@@ -564,6 +571,13 @@ int main(int argc, char* argv[]) {
                 std::cout << "[settings] transport policy = "
                           << (appliedTransportPolicy == 1 ? "USB only"
                               : appliedTransportPolicy == 2 ? "Wi-Fi only" : "auto")
+                          << std::endl;
+            }
+            if (Status().directionRequest.load() >= 0) {
+                const int want = Status().directionRequest.load();
+                connectionMgr.SendMirrorRequest(uint8_t(want));
+                Status().directionRequest.store(-1);
+                std::cout << "[mirror] request " << (want ? "start" : "stop")
                           << std::endl;
             }
             switch (Status().quality.load()) {

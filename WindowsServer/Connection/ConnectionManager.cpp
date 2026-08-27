@@ -41,8 +41,9 @@ SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, ui
 }
 
 bool ConnectionManager::Start(const Config& config, InputCallback onInput,
-                              DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
-                              ReverseControlCallback onReverseControl, StateCallback onState) {
+                               DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
+                               ReverseControlCallback onReverseControl,
+                               MirrorStatusCallback onMirrorStatus, StateCallback onState) {
     const PairingToken token = settings::PairingToken();
     if (std::all_of(token.begin(), token.end(), [](uint8_t byte) { return byte == 0; })) {
         if (onState) onState("FATAL: could not create pairing token");
@@ -53,6 +54,7 @@ bool ConnectionManager::Start(const Config& config, InputCallback onInput,
     m_OnDisplay = std::move(onDisplay);
     m_OnReverseVideo = std::move(onReverseVideo);
     m_OnReverseControl = std::move(onReverseControl);
+    m_OnMirrorStatus = std::move(onMirrorStatus);
     m_OnState = std::move(onState);
 
     // USB listener: loopback only. Preferred port first, dynamic on conflict.
@@ -231,6 +233,7 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
         [this](uint8_t reason, const std::string& detail) {
             if (m_OnReverseControl) m_OnReverseControl(reason, detail);
         },
+        [this](uint8_t state) { if (m_OnMirrorStatus) m_OnMirrorStatus(state); },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
 
     const char* roleName = session->Role() == SessionRole::Forward ? "forward" : "reverse";
@@ -331,6 +334,16 @@ bool ConnectionManager::SendReverseControl(uint8_t cmd, const std::string& detai
     }
     if (!active || !active->IsAlive()) return false;
     return active->SendReverseControl(cmd, detail);
+}
+
+bool ConnectionManager::SendMirrorRequest(uint8_t start) {
+    std::shared_ptr<ProtocolSession> active;
+    {
+        std::lock_guard<std::mutex> lock(m_SessionMutex);
+        active = FindRoleLocked(SessionRole::Forward);
+    }
+    if (!active || !active->IsAlive()) return false;
+    return active->SendMirrorRequest(start);
 }
 
 ConnectionManager::Admission ConnectionManager::AdmitLocked(

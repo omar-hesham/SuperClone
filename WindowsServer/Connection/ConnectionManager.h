@@ -31,11 +31,13 @@ public:
     using DisplayCallback = std::function<void(uint8_t target)>;
     using ReverseVideoCallback = ProtocolSession::ReverseVideoCallback;
     using ReverseControlCallback = ProtocolSession::ReverseControlCallback;
+    using MirrorStatusCallback = ProtocolSession::MirrorStatusCallback;
     using StateCallback = std::function<void(const std::string& message)>;
 
     bool Start(const Config& config, InputCallback onInput,
-               DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
-               ReverseControlCallback onReverseControl, StateCallback onState);
+                DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
+                ReverseControlCallback onReverseControl, MirrorStatusCallback onMirrorStatus,
+                StateCallback onState);
     void Stop();
 
     uint16_t UsbPort() const { return m_UsbPort; }
@@ -56,6 +58,7 @@ public:
     void SetTransportPolicy(int policy);
     bool SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
+    bool SendMirrorRequest(uint8_t start);
 
 private:
     struct RoleSlots {
@@ -86,6 +89,7 @@ private:
     DisplayCallback m_OnDisplay;
     ReverseVideoCallback m_OnReverseVideo;
     ReverseControlCallback m_OnReverseControl;
+    MirrorStatusCallback m_OnMirrorStatus;
     StateCallback m_OnState;
 
     SOCKET m_UsbListen = INVALID_SOCKET;

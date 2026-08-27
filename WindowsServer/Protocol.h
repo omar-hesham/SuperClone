@@ -27,6 +27,8 @@ enum MsgType : uint8_t {
     MSG_REV_VIDEO_FRAME = 0x11,
     MSG_SELECT_DISPLAY = 0x12,
     MSG_REV_CONTROL = 0x13,
+    MSG_MIRROR_REQUEST = 0x14, // PC -> tablet: payload[0] 1 start, 0 stop
+    MSG_MIRROR_STATUS  = 0x15, // tablet -> PC: payload[0] 1 capturing, 0 stopped
     MSG_INPUT_EVENT = 0x20,
     MSG_INPUT_BATCH = 0x21,
     MSG_PING        = 0x30,
@@ -118,6 +120,7 @@ public:
     using ReverseVideoCallback = std::function<void(uint8_t flags, uint32_t seq,
                                                      const uint8_t* data, size_t len)>;
     using ReverseControlCallback = std::function<void(uint8_t reason, const std::string& detail)>;
+    using MirrorStatusCallback = std::function<void(uint8_t state)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 
     ProtocolSession(SOCKET socket, TransportKind kind);
@@ -130,10 +133,11 @@ public:
                             const PairingToken& pairingToken);
 
     void Start(InputCallback onInput, DisplayCallback onDisplay,
-               ReverseVideoCallback onReverseVideo, ReverseControlCallback onReverseControl,
-               ClosedCallback onClosed);
+                ReverseVideoCallback onReverseVideo, ReverseControlCallback onReverseControl,
+                MirrorStatusCallback onMirrorStatus, ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
+    bool SendMirrorRequest(uint8_t start);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
 
@@ -162,6 +166,7 @@ private:
     DisplayCallback m_OnDisplay;
     ReverseVideoCallback m_OnReverseVideo;
     ReverseControlCallback m_OnReverseControl;
+    MirrorStatusCallback m_OnMirrorStatus;
     ClosedCallback m_OnClosed;
     std::mutex m_CloseMutex;
 };

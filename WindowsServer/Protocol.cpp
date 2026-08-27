@@ -170,9 +170,10 @@ bool ProtocolSession::SendServerHelloAck(uint16_t width, uint16_t height, uint8_
 }
 
 void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay,
-                            ReverseVideoCallback onReverseVideo,
-                            ReverseControlCallback onReverseControl,
-                            ClosedCallback onClosed) {
+                             ReverseVideoCallback onReverseVideo,
+                             ReverseControlCallback onReverseControl,
+                             MirrorStatusCallback onMirrorStatus,
+                             ClosedCallback onClosed) {
     bool alreadyClosed = false;
     {
         std::lock_guard<std::mutex> lock(m_CloseMutex);
@@ -183,6 +184,7 @@ void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay,
             m_OnDisplay = std::move(onDisplay);
             m_OnReverseVideo = std::move(onReverseVideo);
             m_OnReverseControl = std::move(onReverseControl);
+            m_OnMirrorStatus = std::move(onMirrorStatus);
             m_OnClosed = std::move(onClosed);
             m_Started = true;
         }
@@ -221,6 +223,13 @@ bool ProtocolSession::SendReverseControl(uint8_t cmd, const std::string& detail)
     payload.insert(payload.end(), detail.begin(), detail.end());
     std::lock_guard<std::mutex> lock(m_SendMutex);
     return SendFrameLocked(MSG_REV_CONTROL, 0, payload.data(), payload.size());
+}
+
+bool ProtocolSession::SendMirrorRequest(uint8_t start) {
+    if (m_Closed.load() || m_Role != SessionRole::Forward) return false;
+    uint8_t payload[1] = { start ? uint8_t(1) : uint8_t(0) };
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    return SendFrameLocked(MSG_MIRROR_REQUEST, 0, payload, sizeof(payload));
 }
 
 bool ProtocolSession::SendVideo(const uint8_t* data, size_t len, uint8_t flags) {
@@ -375,6 +384,22 @@ void ProtocolSession::ReaderLoop() {
             if (m_OnReverseControl) {
                 m_OnReverseControl(payload[0], std::string(payload.begin() + 1, payload.end()));
             }
+            break;
+        case MSG_MIRROR_REQUEST:
+            // The server SENDS this; a client must never send it. A client->server
+            // request arriving here is a protocol error.
+            closeReason = "mirror request received on server";
+            goto done;
+        case MSG_MIRROR_STATUS:
+            if (m_Role != SessionRole::Forward) {
+                closeReason = "mirror status on reverse session";
+                goto done;
+            }
+            if (payload.empty()) {
+                closeReason = "malformed mirror status";
+                goto done;
+            }
+            if (m_OnMirrorStatus) m_OnMirrorStatus(payload[0]);
             break;
         case MSG_DISCONNECT:
             closeReason = "client requested disconnect";

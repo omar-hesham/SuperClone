@@ -25,6 +25,14 @@ struct StatusBoard {
     std::atomic<bool> pauseRequested{ false };
     std::atomic<bool> quitRequested{ false };
 
+    // Reverse-mirror (tablet screen -> PC window) direction control.
+    // mirrorState: 0 stopped, 1 capturing (set by the mirror-status handler).
+    // directionRequest: -1 none, 0 request stop, 1 request start. The UI thread
+    // stores a request here; Main's loop sends it (no networking from the UI
+    // thread) and resets it to -1.
+    std::atomic<int>  mirrorState{ 0 };
+    std::atomic<int>  directionRequest{ -1 };
+
     // Settings the user can change while it runs. Applying them means rebuilding
     // the encoder, so the pipeline waits for applyRequested rather than reacting
     // to every click, and reuses the same teardown path the hot-plug watchdog
