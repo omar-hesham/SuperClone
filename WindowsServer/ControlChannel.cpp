@@ -382,11 +382,23 @@ bool ControlChannel::Start(const std::wstring& adbPath, const std::string& seria
     if (!SetupForward(port)) { Stop(); return false; }
     m_LocalPort = port;
     if (!ConnectLocal(port)) { Stop(); return false; }
+
+    // Seed the last-sent size with the launch size so the poller only re-sends
+    // when the live display size actually changes (rotation).
+    m_LastSentW = m_DisplayW;
+    m_LastSentH = m_DisplayH;
+    m_RotationRunning = true;
+    m_RotationThread = std::thread([this]() { RotationPoller(); });
     return true;
 }
 
 void ControlChannel::Stop() {
     m_Connected = false;
+    m_RotationRunning = false;
+    if (m_RotationThread.joinable()) {
+        m_RotationThread.join();
+        std::cout << "[control] rotation poller stopped" << std::endl;
+    }
     if (m_Socket != INVALID_SOCKET) {
         closesocket(m_Socket);
         m_Socket = INVALID_SOCKET;
@@ -447,6 +459,61 @@ bool ControlChannel::SendPointer(uint8_t type, float nx, float ny, float pressur
         total += n;
     }
     return true;
+}
+
+bool ControlChannel::SendSetDisplay(int w, int h) {
+    if (!m_Connected.load()) return false;
+    if (w <= 0 || w > 65535 || h <= 0 || h > 65535) return false;
+
+    uint8_t buf[9];
+    buf[0] = static_cast<uint8_t>(5 & 0xFF);            // TYPE_SET_DISPLAY
+    buf[1] = static_cast<uint8_t>((w >> 8) & 0xFF);      // displayW high
+    buf[2] = static_cast<uint8_t>(w & 0xFF);            // displayW low
+    buf[3] = static_cast<uint8_t>((h >> 8) & 0xFF);      // displayH high
+    buf[4] = static_cast<uint8_t>(h & 0xFF);            // displayH low
+    buf[5] = 0x00;
+    buf[6] = 0x00;
+    buf[7] = 0x00;
+    buf[8] = 0x00;
+
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    if (m_Socket == INVALID_SOCKET) return false;
+
+    int total = 0;
+    while (total < static_cast<int>(sizeof(buf))) {
+        int n = send(m_Socket, reinterpret_cast<const char*>(buf) + total,
+                     static_cast<int>(sizeof(buf)) - total, 0);
+        if (n <= 0) {
+            std::cerr << "[control] send-set-display failed: " << WSAGetLastError() << std::endl;
+            m_Connected = false;
+            return false;
+        }
+        total += n;
+    }
+    return true;
+}
+
+void ControlChannel::RotationPoller() {
+    constexpr int POLL_MS = 700;
+    while (m_RotationRunning.load()) {
+        // Only poll while the channel is actually live; otherwise just wait.
+        if (m_Connected.load()) {
+            int w = 0, h = 0;
+            if (QueryDisplaySize(w, h)) {
+                if (w != m_LastSentW || h != m_LastSentH) {
+                    if (SendSetDisplay(w, h)) {
+                        m_LastSentW = w;
+                        m_LastSentH = h;
+                        std::cout << "[control] control display updated " << w << "x" << h << std::endl;
+                    }
+                }
+            }
+        }
+        // Sleep in short slices so Stop() is responsive.
+        for (int i = 0; i < POLL_MS / 50 && m_RotationRunning.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
 }
 
 } // namespace superclone

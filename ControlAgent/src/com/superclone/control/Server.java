@@ -26,12 +26,19 @@ import java.io.InputStream;
 public final class Server {
 
     // Command layout (9 bytes, big-endian):
-    //   [0]      type      (0 DOWN, 1 MOVE, 2 UP, 3 HOVER, 4 CANCEL)
+    //   [0]      type      (0 DOWN, 1 MOVE, 2 UP, 3 HOVER, 4 CANCEL, 5 SET_DISPLAY)
     //   [1..2]   nx        uint16  normalized x * 65535
     //   [3..4]   ny        uint16  normalized y * 65535
     //   [5..6]   pressure  uint16  pressure * 65535 (0..1)
     //   [7]      flags     bit0 = stylus (else touch)
     //   [8]      reserved
+    //
+    //   type 5 (SET_DISPLAY) reinterprets the payload:
+    //     [1..2] new displayW (uint16)
+    //     [3..4] new displayH (uint16)
+    //   It updates the pixel-mapping size used below and injects nothing. This
+    //   lets the PC keep the mapping matched to the live rotation without a
+    //   reconnect (the display size changes when the tablet rotates).
     private static final int CMD_LEN = 9;
 
     private static final byte TYPE_DOWN = 0;
@@ -39,6 +46,7 @@ public final class Server {
     private static final byte TYPE_UP = 2;
     private static final byte TYPE_HOVER = 3;
     private static final byte TYPE_CANCEL = 4;
+    private static final byte TYPE_SET_DISPLAY = 5;
 
     private static final int MAX_CREATE_FAILS = 5;
 
@@ -48,8 +56,12 @@ public final class Server {
     // device-side abstract socket is wired through).
     private static final byte READY_BYTE = (byte) 0xAA;
 
-    private static int sDisplayW;
-    private static int sDisplayH;
+    // Live display size used for normalized->pixel mapping. volatile so a
+    // SET_DISPLAY update from the command loop is immediately visible to the
+    // injection path (both run on the same thread, but the value must not be
+    // cached/stale across commands).
+    private static volatile int sDisplayW;
+    private static volatile int sDisplayH;
 
     public static void main(String[] args) {
         if (args.length < 4 || !"server".equals(args[0])) {
@@ -146,6 +158,20 @@ public final class Server {
             final int pressureRaw = ((buf[5] & 0xFF) << 8) | (buf[6] & 0xFF);
             final int flags = buf[7] & 0xFF;
             // buf[8] reserved
+
+            // SET_DISPLAY: update the live mapping size from the reinterpreted
+            // payload and inject nothing. This must be handled before the
+            // normalized->pixel math below, which depends on sDisplayW/H.
+            if (type == TYPE_SET_DISPLAY) {
+                final int newW = ((buf[1] & 0xFF) << 8) | (buf[2] & 0xFF);
+                final int newH = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
+                if (newW > 0 && newH > 0) {
+                    sDisplayW = newW;
+                    sDisplayH = newH;
+                    System.out.println("DISPLAY UPDATED " + sDisplayW + "x" + sDisplayH);
+                }
+                continue;
+            }
 
             final boolean stylus = (flags & 0x01) != 0;
             final float pressure = pressureRaw / 65535.0f;

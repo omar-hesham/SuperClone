@@ -40,6 +40,11 @@ public:
     // nx,ny,pressure in 0..1 ; stylus selects the stylus source/tool type.
     bool SendPointer(uint8_t type, float nx, float ny, float pressure, bool stylus);
 
+    // Send a SET_DISPLAY command (type 5) carrying the live display W/H so the
+    // agent's normalized->pixel mapping tracks the current rotation. Used by the
+    // rotation poller; safe to call any time after Start().
+    bool SendSetDisplay(int w, int h);
+
     bool IsConnected() const { return m_Connected.load(); }
 
 private:
@@ -51,6 +56,7 @@ private:
     bool SetupForward(int& localPort);
     bool ConnectLocal(int localPort);
     bool DiscoverSerial();
+    void RotationPoller();
     void AgentLogDrainer();
 
     static std::wstring Utf8ToWide(const std::string& s);
@@ -82,6 +88,13 @@ private:
 
     int m_LocalPort = 0;
     std::atomic<bool> m_Connected{ false };
+
+    // Rotation poller: re-queries the display size and re-sends SET_DISPLAY
+    // whenever it changes (tablet rotates), keeping the agent mapping live.
+    std::thread m_RotationThread;
+    std::atomic<bool> m_RotationRunning{ false };
+    int m_LastSentW = 0;
+    int m_LastSentH = 0;
 };
 
 } // namespace superclone
