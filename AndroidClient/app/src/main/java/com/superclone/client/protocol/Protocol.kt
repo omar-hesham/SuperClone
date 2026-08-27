@@ -20,6 +20,8 @@ object Protocol {
     const val MSG_REV_VIDEO_FRAME = 0x11
     const val MSG_SELECT_DISPLAY = 0x12
     const val MSG_REV_CONTROL = 0x13
+    const val MSG_MIRROR_REQUEST = 0x14 // PC -> tablet: payload[0] 1 start, 0 stop
+    const val MSG_MIRROR_STATUS = 0x15  // tablet -> PC: payload[0] 1 capturing, 0 stopped
     const val MSG_INPUT_EVENT = 0x20
     const val MSG_INPUT_BATCH = 0x21
     const val MSG_PING = 0x30

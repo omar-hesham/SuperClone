@@ -26,6 +26,7 @@ class ConnectionManager(
         fun onState(state: ConnectionState, detail: String)
         fun onConnected(transportName: String, width: Int, height: Int, fps: Int, codec: Int)
         fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray)
+        fun onMirrorRequest(start: Int)
     }
 
     private val tag = "SuperClone_ConnMgr"
@@ -59,6 +60,10 @@ class ConnectionManager(
         session?.takeIf { it.isAlive }?.sendDisplaySelection(target)
     }
 
+    fun sendMirrorStatus(state: Int) {
+        session?.takeIf { it.isAlive }?.sendMirrorStatus(state)
+    }
+
     private fun loop() {
         var backoffIdx = 0
         while (running.get()) {
@@ -83,9 +88,9 @@ class ConnectionManager(
                     return
                 }
 
-                val s = ProtocolSession(socket, pairingIdentity, transport.isUsb) { flags, seq, payload ->
-                    listener.onVideoFrame(flags, seq, payload)
-                }
+                val s = ProtocolSession(socket, pairingIdentity, transport.isUsb,
+                    onVideoFrame = { flags, seq, payload -> listener.onVideoFrame(flags, seq, payload) },
+                    onMirrorRequest = { start -> listener.onMirrorRequest(start) })
                 if (!s.handshake(requestWidth, requestHeight, requestFps)) {
                     s.close("handshake failed")
                     continue

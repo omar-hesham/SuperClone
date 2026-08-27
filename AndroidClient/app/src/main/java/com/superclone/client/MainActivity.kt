@@ -71,6 +71,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var negotiatedCodec = Protocol.CODEC_AVC
     private var negotiatedWidth = 2456  // MatePad 11.5 native panel
     private var negotiatedHeight = 1600
+    @Volatile private var activityResumed = false
     private var syntheticCount = 0L
     // Manager teardown blocks up to join(1500) - never on the UI thread (ANR).
     private val teardownExecutor = Executors.newSingleThreadExecutor { r ->
@@ -82,6 +83,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!active && detail != "Mirror off") {
                 prefs.edit().putBoolean("mirror_to_pc", false).apply()
             }
+            // Keep the PC dashboard radio in sync: report true capture state.
+            connectionManager?.sendMirrorStatus(if (active) 1 else 0)
             updateMirrorUi(active, detail)
         }
     }
@@ -108,6 +111,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val data = result.data
         if (result.resultCode != Activity.RESULT_OK || data == null) {
             prefs.edit().putBoolean("mirror_to_pc", false).apply()
+            // Consent was denied (possibly from a PC start request): report
+            // stopped so the dashboard radio does not stay on "Tablet -> PC".
+            connectionManager?.sendMirrorStatus(0)
             updateMirrorUi(false, "Permission not granted")
             return@registerForActivityResult
         }
@@ -330,6 +336,40 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         decoder.decodeFrame(payload, flags and Protocol.FLAG_VIDEO_CONFIG != 0)
                     }
                 }
+
+                override fun onMirrorRequest(start: Int) {
+                    // PC -> tablet direction request. The two paths (this and the
+                    // on-screen "Mirror to PC" toggle) are two views of the same
+                    // state; both drive the same capture start/stop.
+                    runOnUiThread {
+                        if (start == 1) {
+                            // A start request MUST surface the consent dialog
+                            // (mandatory per session on API 31); it cannot start
+                            // silently. If we cannot bring the activity forward
+                            // to show it, report stopped so the PC never falsely
+                            // shows the mirror as on.
+                            if (reverseService?.isCapturing == true || projectionRequestPending) return@runOnUiThread
+                            if (!activityResumed) {
+                                connectionManager?.sendMirrorStatus(0)
+                                return@runOnUiThread
+                            }
+                            bringActivityToForeground()
+                            projectionRequestPending = true
+                            updateMirrorUi(false, "Waiting for permission...")
+                            val manager = getSystemService(MediaProjectionManager::class.java)
+                            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+                        } else {
+                            val service = reverseService
+                            if (service?.isCapturing == true) {
+                                prefs.edit().putBoolean("mirror_to_pc", false).apply()
+                                // onCaptureState(false) will report status 0.
+                                service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
+                            } else {
+                                connectionManager?.sendMirrorStatus(0)
+                            }
+                        }
+                    }
+                }
             })
         connectionManager = manager
         manager.start()
@@ -345,6 +385,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Decoder teardown stays synchronous: the surface is invalid once we
         // return, and the lock guarantees no decode is in flight afterwards.
         stopDecoder()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
+    }
+
+    /** Bring this activity to the front so the mandatory consent dialog can show. */
+    private fun bringActivityToForeground() {
+        if (activityResumed) return
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Log.w("SuperClone", "Could not bring activity to foreground")
+        }
     }
 
     override fun onDestroy() {

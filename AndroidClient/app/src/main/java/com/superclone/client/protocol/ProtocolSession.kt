@@ -23,7 +23,8 @@ class ProtocolSession(
     private val socket: Socket,
     private val identity: PairingIdentity,
     private val isUsb: Boolean,
-    private val onVideoFrame: (flags: Int, seq: Long, payload: ByteArray) -> Unit
+    private val onVideoFrame: (flags: Int, seq: Long, payload: ByteArray) -> Unit,
+    private val onMirrorRequest: ((start: Int) -> Unit)? = null
 ) {
     private val tag = "SuperClone_Session"
     private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
@@ -134,6 +135,12 @@ class ProtocolSession(
             byteArrayOf(target.toByte())))
     }
 
+    /** Tablet -> PC: report reverse capture state (1 capturing, 0 stopped). */
+    fun sendMirrorStatus(state: Int) {
+        enqueueControl(buildFrame(Protocol.MSG_MIRROR_STATUS, 0, 0,
+            byteArrayOf((if (state != 0) 1 else 0).toByte())))
+    }
+
     fun awaitClosed() {
         try {
             closedLatch.await()
@@ -179,6 +186,13 @@ class ProtocolSession(
                     // a slow-but-alive link reaped by the server's 3s dead-timer.
                     Protocol.MSG_PING -> enqueueControl(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
                     Protocol.MSG_PONG -> {}
+                    Protocol.MSG_MIRROR_REQUEST -> {
+                        // PC asks the tablet to start/stop reverse mirror. The
+                        // PC never sends MSG_MIRROR_STATUS (the tablet does), so
+                        // a status arriving here is a protocol error.
+                        onMirrorRequest?.invoke(payload.firstOrNull()?.toInt() ?: 0)
+                    }
+                    Protocol.MSG_MIRROR_STATUS -> { close("mirror status received on client"); return }
                     Protocol.MSG_REV_VIDEO_FRAME -> { close("reverse video on forward session"); return }
                     Protocol.MSG_REJECT -> { close("rejected by server"); return }
                     Protocol.MSG_DISCONNECT -> { close("server disconnected"); return }
