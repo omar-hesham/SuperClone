@@ -45,6 +45,8 @@ public:
 private:
     bool PushDex();
     bool QueryDisplaySize(int& w, int& h);
+    bool QueryDisplaySizeWm(int& w, int& h);
+    int QueryRotation();
     bool LaunchAgent();
     bool SetupForward(int& localPort);
     bool ConnectLocal(int localPort);
@@ -60,6 +62,7 @@ private:
 
     int m_DisplayW = 0;
     int m_DisplayH = 0;
+    int m_DisplayRotation = 0;   // 0/1/2/3 = 0/90/180/270, from dumpsys
 
 #ifdef _WIN32
     SOCKET m_Socket = INVALID_SOCKET;

@@ -86,6 +86,57 @@ bool ControlChannel::PushDex() {
 }
 
 bool ControlChannel::QueryDisplaySize(int& w, int& h) {
+    // Primary: the CURRENT (rotation-applied) logical size. `wm size` reports the
+    // natural/portrait resolution, which is wrong when the tablet runs landscape
+    // - the agent would then map normalized coords onto swapped dims and inject
+    // a rotated pointer. `dumpsys window displays` exposes `cur=WxH` for the
+    // active rotation (vs `init=WxH` natural), so prefer it.
+    {
+        std::wstring args = L"-s " + Utf8ToWide(m_Serial) + L" shell dumpsys window displays";
+        AdbResult r = RunAdbCommand(m_AdbPath, args, 8000);
+        if (r.launched && !r.timedOut) {
+            const std::string out = r.output;
+            size_t cur = out.find("cur=");
+            if (cur != std::string::npos) {
+                size_t i = cur + strlen("cur=");
+                while (i < out.size()) {
+                    if (out[i] >= '0' && out[i] <= '9') {
+                        size_t s = i;
+                        while (i < out.size() && out[i] >= '0' && out[i] <= '9') ++i;
+                        if (i < out.size() && out[i] == 'x') {
+                            size_t j = i + 1;
+                            size_t s2 = j;
+                            while (j < out.size() && out[j] >= '0' && out[j] <= '9') ++j;
+                            if (j > s2) {
+                                w = std::stoi(out.substr(s, i - s));
+                                h = std::stoi(out.substr(s2, j - s2));
+                                m_DisplayRotation = QueryRotation();
+                                std::cout << "[control] control display " << w << "x" << h
+                                          << " rot=" << m_DisplayRotation << " (dumpsys cur)" << std::endl;
+                                return true;
+                            }
+                        }
+                    }
+                    ++i;
+                }
+            }
+        }
+    }
+    // Fallback: `wm size` gives the natural size; swap to landscape if the
+    // current rotation is 1 or 3 (90/270).
+    if (QueryDisplaySizeWm(w, h)) {
+        const int rot = QueryRotation();
+        if (rot == 1 || rot == 3) { int t = w; w = h; h = t; }
+        m_DisplayRotation = rot;
+        std::cout << "[control] control display " << w << "x" << h
+                  << " rot=" << rot << " (wm fallback)" << std::endl;
+        return true;
+    }
+    std::cerr << "[control] could not determine display size" << std::endl;
+    return false;
+}
+
+bool ControlChannel::QueryDisplaySizeWm(int& w, int& h) {
     std::wstring args = L"-s " + Utf8ToWide(m_Serial) + L" shell wm size";
     AdbResult r = RunAdbCommand(m_AdbPath, args, 8000);
     if (!r.launched || r.timedOut || r.exitCode != 0) return false;
@@ -105,15 +156,40 @@ bool ControlChannel::QueryDisplaySize(int& w, int& h) {
                 if (j > s2) {
                     w = std::stoi(out.substr(s, i - s));
                     h = std::stoi(out.substr(s2, j - s2));
-                    std::cout << "[control] display size " << w << "x" << h << std::endl;
                     return true;
                 }
             }
         }
         ++i;
     }
-    std::cerr << "[control] could not parse display size from: " << out << std::endl;
     return false;
+}
+
+int ControlChannel::QueryRotation() {
+    // ROTATION_90/180/270 -> 1/2/3. `mCurrentRotation` in `dumpsys display` is
+    // the most reliable single source; fall back to 0 if undetectable.
+    std::wstring args = L"-s " + Utf8ToWide(m_Serial) + L" shell dumpsys display";
+    AdbResult r = RunAdbCommand(m_AdbPath, args, 8000);
+    if (!r.launched || r.timedOut) return 0;
+    const std::string out = r.output;
+    size_t pos = out.find("mCurrentRotation");
+    if (pos == std::string::npos) return 0;
+    const std::string rest = out.substr(pos);
+    const char* sym[] = { "ROTATION_0", "ROTATION_90", "ROTATION_180", "ROTATION_270" };
+    const int val[] = { 0, 1, 2, 3 };
+    for (int k = 1; k < 4; ++k) {
+        if (rest.find(sym[k]) != std::string::npos) return val[k];
+    }
+    if (rest.find(sym[0]) != std::string::npos) return 0;
+    // numeric form "mCurrentRotation=1"
+    size_t i = 0;
+    while (i < rest.size() && (rest[i] < '0' || rest[i] > '9')) ++i;
+    if (i < rest.size()) {
+        size_t s = i;
+        while (i < rest.size() && rest[i] >= '0' && rest[i] <= '9') ++i;
+        return std::stoi(rest.substr(s, i - s));
+    }
+    return 0;
 }
 
 bool ControlChannel::LaunchAgent() {
