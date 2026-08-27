@@ -202,6 +202,16 @@ bool ControlChannel::LaunchAgent() {
         return false;
     }
 
+    // Kill any stale agent so the abstract socket "scln-control" is free and we
+    // never land in "Address already in use". The process name is app_process,
+    // not com.superclone.control, so match on the command line instead.
+    {
+        std::wstring killArgs = L"-s " + Utf8ToWide(m_Serial)
+            + L" shell \"for p in /proc/[0-9]*; do grep -qa com.superclone.control $p/cmdline 2>/dev/null && kill -9 ${p##*/} 2>/dev/null; done; true\"";
+        RunAdbCommand(m_AdbPath, killArgs, 5000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+
     std::wstringstream cmd;
     cmd << L"-s " << Utf8ToWide(m_Serial)
         << L" shell CLASSPATH=/data/local/tmp/scln-agent.dex app_process /system/bin"
@@ -286,7 +296,19 @@ bool ControlChannel::SetupForward(int& localPort) {
 }
 
 bool ControlChannel::ConnectLocal(int localPort) {
-    for (int attempt = 0; attempt < 25; ++attempt) {
+    // The agent sends one ready byte (0xAA) right after accept(); we must read it
+    // before considering the channel live. adb accepts the PC's connect()
+    // immediately (local side) but the bridge to the device-side abstract socket
+    // may not be wired yet, leaving a half-open connection whose first send is
+    // reset (WSAECONNABORTED). So: connect, set a recv timeout, read the byte,
+    // and only mark connected on 0xAA - otherwise re-connect (the forward
+    // persists) up to 10 times.
+    const int MAX_ATTEMPTS = 10;
+    const int RETRY_SLEEP_MS = 200;
+    const int READY_TIMEOUT_MS = 800;
+    constexpr uint8_t READY_BYTE = 0xAA;
+
+    for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
         m_Socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_Socket == INVALID_SOCKET) {
             std::cerr << "[control] socket() failed: " << WSAGetLastError() << std::endl;
@@ -296,14 +318,39 @@ bool ControlChannel::ConnectLocal(int localPort) {
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<u_short>(localPort));
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        if (connect(m_Socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            std::cout << "[control] connected to 127.0.0.1:" << localPort << std::endl;
+        if (connect(m_Socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            closesocket(m_Socket);
+            m_Socket = INVALID_SOCKET;
+            std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_SLEEP_MS));
+            continue;
+        }
+
+        // Bound the handshake read so a half-open connection cannot hang forever.
+        DWORD rcvTimeout = READY_TIMEOUT_MS;
+        setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+
+        uint8_t b = 0;
+        int n = recv(m_Socket, reinterpret_cast<char*>(&b), 1, 0);
+        if (n == 1 && b == READY_BYTE) {
+            // Clear the recv timeout so the socket behaves normally for sending.
+            rcvTimeout = 0;
+            setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+            std::cout << "[control] connected to 127.0.0.1:" << localPort
+                      << " (handshake 0xAA ok)" << std::endl;
             m_Connected = true;
             return true;
         }
+
+        // Bad/missing byte (timeout, 0, or wrong value): reset and retry.
+        std::cerr << "[control] ready-byte handshake failed (n=" << n
+                  << ", byte=0x" << std::hex << int(b) << std::dec
+                  << ") - retrying connect (" << (attempt + 1) << "/"
+                  << MAX_ATTEMPTS << ")" << std::endl;
         closesocket(m_Socket);
         m_Socket = INVALID_SOCKET;
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_SLEEP_MS));
     }
     std::cerr << "[control] could not connect to local forward after retries" << std::endl;
     return false;
@@ -361,7 +408,7 @@ void ControlChannel::Stop() {
     // Best-effort: kill any orphaned agent left on the device.
     if (!m_AdbPath.empty()) {
         std::wstring killArgs = L"-s " + Utf8ToWide(m_Serial)
-            + L" shell \"pkill -9 -f com.superclone.control.Server\"";
+            + L" shell \"for p in /proc/[0-9]*; do grep -qa com.superclone.control $p/cmdline 2>/dev/null && kill -9 ${p##*/} 2>/dev/null; done; true\"";
         RunAdbCommand(m_AdbPath, killArgs, 5000);
     }
     std::cout << "[control] channel stopped" << std::endl;

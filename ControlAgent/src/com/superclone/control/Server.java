@@ -40,7 +40,13 @@ public final class Server {
     private static final byte TYPE_HOVER = 3;
     private static final byte TYPE_CANCEL = 4;
 
-    private static final int MAX_CREATE_FAILS = 10;
+    private static final int MAX_CREATE_FAILS = 5;
+
+    // Ready handshake byte sent to the PC immediately after accept() so the
+    // PC knows the end-to-end adb bridge is live (guards against the
+    // half-open connect race where adb accepts the TCP side before the
+    // device-side abstract socket is wired through).
+    private static final byte READY_BYTE = (byte) 0xAA;
 
     private static int sDisplayW;
     private static int sDisplayH;
@@ -90,6 +96,18 @@ public final class Server {
                     continue;
                 }
                 System.out.println("CLIENT CONNECTED");
+                // Ready-byte handshake: prove the device-side socket is wired
+                // through before the PC sends any pointer. If the write fails the
+                // client will not see 0xAA and will retry its connect.
+                try {
+                    client.getOutputStream().write(READY_BYTE);
+                    client.getOutputStream().flush();
+                } catch (IOException e) {
+                    System.err.println("ready-byte write failed: " + e);
+                    safeClose(client);
+                    safeClose(server);
+                    continue;
+                }
                 handleClient(client, ei);
             } catch (IOException e) {
                 System.err.println("accept failed: " + e);
