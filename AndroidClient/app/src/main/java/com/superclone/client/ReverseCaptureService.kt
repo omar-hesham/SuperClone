@@ -70,6 +70,9 @@ class ReverseCaptureService : Service() {
                 }
 
                 override fun onSessionStopped(reason: String) = Unit
+                override fun onRequestIdr() {
+                    capture?.requestIdr()
+                }
             },
         )
         connectionManager = manager

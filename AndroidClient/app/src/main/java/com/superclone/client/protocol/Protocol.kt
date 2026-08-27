@@ -27,6 +27,7 @@ object Protocol {
     const val MSG_DISCONNECT = 0x3F
 
     const val FLAG_VIDEO_CONFIG = 0x01     // payload starts with SPS/PPS and contains an IDR
+    const val FLAG_VIDEO_KEYFRAME = 0x02   // payload starts with an IDR
     const val FLAG_VIDEO_SYNTHETIC = 0x80  // transport-test payload, do not decode
 
     const val REV_STOP_PROJECTION_REVOKED = 1

@@ -22,6 +22,7 @@ public:
     bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context, FrameCallback callback);
     bool FeedAccessUnit(const uint8_t* data, size_t len, bool configAndIdr, uint32_t sequence);
     void Pump();
+    void Flush();
     void Cleanup();
 
     uint64_t DecoderErrors() const { return m_Errors.load(); }

@@ -61,7 +61,12 @@ class ReverseCapture(
         }
     }
 
+    private val requestIdrPending = AtomicBoolean(false)
     val isRunning: Boolean get() = running.get()
+
+    fun requestIdr() {
+        requestIdrPending.set(true)
+    }
 
     /** Returns true only after encoder, callback, and VirtualDisplay are live. */
     fun start(): Boolean {
@@ -83,11 +88,15 @@ class ReverseCapture(
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, choice.bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, choice.fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, choice.fps)
                 setInteger(MediaFormat.KEY_PROFILE, choice.profile)
                 setInteger(MediaFormat.KEY_LEVEL, choice.level)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setFloat("max-fps-to-encoder", 30f)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
@@ -184,7 +193,7 @@ class ReverseCapture(
         var statBytes = 0L
         while (!stopRequested.get()) {
             val generation = requestedGeneration
-            if (generation != handledGeneration) {
+            if (generation != handledGeneration || requestIdrPending.compareAndSet(true, false)) {
                 handledGeneration = generation
                 bootstrapPending = true
                 requestSyncFrame(codec)
@@ -214,10 +223,10 @@ class ReverseCapture(
 
                 var payload = data
                 var flags = 0
-                if (keyframe && bootstrapPending) {
+                if (keyframe) {
                     val csd = synchronized(csdLock) { cachedCsd.copyOf() }
                     if (csd.isNotEmpty()) payload = csd + data
-                    flags = Protocol.FLAG_VIDEO_CONFIG
+                    flags = Protocol.FLAG_VIDEO_CONFIG or Protocol.FLAG_VIDEO_KEYFRAME
                 }
                 val sent = connectionManager.sendVideo(payload, flags)
                 if (sent) {
@@ -342,7 +351,7 @@ class ReverseCapture(
                     }
                 }
                 if (chosenLevel == 0) continue
-                val bitrate = 6_000_000.coerceIn(
+                val bitrate = 10_000_000.coerceIn(
                     video.bitrateRange.lower,
                     video.bitrateRange.upper,
                 )

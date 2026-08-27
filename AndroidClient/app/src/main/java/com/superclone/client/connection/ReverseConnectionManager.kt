@@ -16,6 +16,7 @@ class ReverseConnectionManager(
     interface Listener {
         fun onSessionStarted(generation: Int)
         fun onSessionStopped(reason: String)
+        fun onRequestIdr()
     }
 
     private val running = AtomicBoolean(false)
@@ -52,7 +53,9 @@ class ReverseConnectionManager(
                 if (!running.get()) return
                 val socket = try { transport.connect() } catch (_: Exception) { continue }
                 if (!running.get()) { socket.close(); return }
-                val candidate = ReverseProtocolSession(socket, identity, transport.isUsb)
+                val candidate = ReverseProtocolSession(socket, identity, transport.isUsb) { cmd ->
+                    if (cmd == 0x10) listener?.onRequestIdr()
+                }
                 if (!candidate.handshake()) { candidate.close("handshake failed"); continue }
                 session = candidate
                 generation += 1

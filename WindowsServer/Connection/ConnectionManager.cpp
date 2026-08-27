@@ -246,6 +246,16 @@ bool ConnectionManager::SendVideoFrame(const uint8_t* data, size_t len, uint8_t 
     return active->SendVideo(data, len, flags);
 }
 
+bool ConnectionManager::SendReverseControl(uint8_t cmd, const std::string& detail) {
+    std::shared_ptr<ProtocolSession> active;
+    {
+        std::lock_guard<std::mutex> lock(m_SessionMutex);
+        active = FindRoleLocked(SessionRole::Reverse);
+    }
+    if (!active || !active->IsAlive()) return false;
+    return active->SendReverseControl(cmd, detail);
+}
+
 ConnectionManager::Admission ConnectionManager::AdmitLocked(
         const std::shared_ptr<ProtocolSession>& session) {
     Admission result;

@@ -42,6 +42,7 @@ public:
     bool HasActiveSession();
     bool HasReverseSession();
     // Encoder must send a config+IDR frame when this returns true (consumed on read).
+    // Encoder must send a config+IDR frame when this returns true (consumed on read).
     bool ConsumeKeyframeRequest();
     // Forces a config+IDR on the next encoded frame (e.g. display hot-plug).
     void RequestKeyframe();
@@ -50,6 +51,7 @@ public:
     // session keeps its originally negotiated size until it reconnects.
     void UpdateStreamSize(uint16_t width, uint16_t height);
     bool SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags);
+    bool SendReverseControl(uint8_t cmd, const std::string& detail);
 
 private:
     struct RoleSlots {

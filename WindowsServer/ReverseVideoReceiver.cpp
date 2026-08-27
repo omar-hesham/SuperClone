@@ -166,6 +166,10 @@ void ReverseVideoReceiver::RestartStream() {
     if (m_Async) PumpAsyncEvents(100);
 }
 
+void ReverseVideoReceiver::Flush() {
+    RestartStream();
+}
+
 bool ReverseVideoReceiver::FeedAccessUnit(
         const uint8_t* data, size_t len, bool configAndIdr, uint32_t sequence) {
     if (!m_Decoder || !data || len == 0 || len > UINT32_MAX) return false;

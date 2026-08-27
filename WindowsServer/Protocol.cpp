@@ -213,6 +213,16 @@ bool ProtocolSession::SendFrameLocked(uint8_t type, uint8_t flags, const uint8_t
     return true;
 }
 
+bool ProtocolSession::SendReverseControl(uint8_t cmd, const std::string& detail) {
+    if (m_Closed.load() || m_Role != SessionRole::Reverse) return false;
+    std::vector<uint8_t> payload;
+    payload.reserve(1 + detail.size());
+    payload.push_back(cmd);
+    payload.insert(payload.end(), detail.begin(), detail.end());
+    std::lock_guard<std::mutex> lock(m_SendMutex);
+    return SendFrameLocked(MSG_REV_CONTROL, 0, payload.data(), payload.size());
+}
+
 bool ProtocolSession::SendVideo(const uint8_t* data, size_t len, uint8_t flags) {
     if (m_Closed.load() || m_Role != SessionRole::Forward || len > MAX_VIDEO_PAYLOAD) return false;
     std::lock_guard<std::mutex> lock(m_SendMutex);

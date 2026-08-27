@@ -23,6 +23,7 @@ class ReverseProtocolSession(
     private val socket: Socket,
     private val identity: PairingIdentity,
     private val isUsb: Boolean,
+    private val onControl: ((Int) -> Unit)? = null,
 ) {
     private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
     private val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 64 * 1024))
@@ -133,6 +134,16 @@ class ReverseProtocolSession(
                     Protocol.MSG_PONG -> Unit
                     Protocol.MSG_REJECT -> return close("rejected by server")
                     Protocol.MSG_DISCONNECT -> return close("server disconnected")
+                    Protocol.MSG_REV_CONTROL -> {
+                        if (payload.isNotEmpty()) {
+                            val cmd = payload[0].toInt() and 0xFF
+                            if (cmd == 0x10) {
+                                onControl?.invoke(cmd)
+                            } else {
+                                Log.w("SuperClone_Reverse", "Ignored unknown reverse control command: 0x${cmd.toString(16)}")
+                            }
+                        }
+                    }
                     else -> return close("message $type is invalid on reverse session")
                 }
             }

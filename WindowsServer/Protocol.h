@@ -34,7 +34,6 @@ enum MsgType : uint8_t {
     MSG_DISCONNECT  = 0x3F,
 };
 
-// VIDEO_FRAME flags
 // 1 = AVC (H.264), 2 = HEVC (H.265). The server picks and tells the client in
 // HELLO_ACK; the client configures its decoder from that byte.
 constexpr uint8_t CODEC_AVC  = 1;
@@ -42,6 +41,7 @@ constexpr uint8_t CODEC_HEVC = 2;
 extern uint8_t g_ServerCodec;
 
 constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS and contains an IDR
+constexpr uint8_t FLAG_VIDEO_KEYFRAME  = 0x02; // payload starts with an IDR
 constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
 
 constexpr uint8_t REV_STOP_PROJECTION_REVOKED = 1;
@@ -133,6 +133,7 @@ public:
                ReverseVideoCallback onReverseVideo, ReverseControlCallback onReverseControl,
                ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
+    bool SendReverseControl(uint8_t cmd, const std::string& detail);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
 
