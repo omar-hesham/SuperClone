@@ -29,8 +29,10 @@ class ReverseProtocolSession(
     private val closed = AtomicBoolean(false)
     private val closedLatch = CountDownLatch(1)
     private val sequence = AtomicInteger(0)
-    private val controlQueue = LinkedBlockingQueue<ByteArray>()
-    private val videoQueue = ArrayBlockingQueue<ByteArray>(8)
+    private data class ControlFrame(val bytes: ByteArray, val flushed: CountDownLatch? = null)
+    private data class VideoFrame(val bytes: ByteArray, val keyframe: Boolean)
+    private val controlQueue = LinkedBlockingQueue<ControlFrame>()
+    private val videoQueue = ArrayBlockingQueue<VideoFrame>(8)
 
     @Volatile var closeReason: String = "closed"; private set
     @Volatile private var lastRxMs = SystemClock.elapsedRealtime()
@@ -61,13 +63,41 @@ class ReverseProtocolSession(
         Thread({ watchdogLoop() }, "scln-reverse-watchdog").apply { isDaemon = true }.start()
     }
 
-    /** Drops the oldest queued AU instead of ever blocking a capture/drain thread. */
+    /** Drops a non-IDR AU first and never blocks the encoder drain thread. */
     fun sendVideo(accessUnit: ByteArray, flags: Int = 0): Boolean {
         if (closed.get() || accessUnit.size > Protocol.MAX_VIDEO_PAYLOAD) return false
-        val frame = buildFrame(Protocol.MSG_REV_VIDEO_FRAME, flags, sequence.getAndIncrement(), accessUnit)
+        val keyframe = flags and Protocol.FLAG_VIDEO_CONFIG != 0
+        val frame = VideoFrame(
+            buildFrame(Protocol.MSG_REV_VIDEO_FRAME, flags, sequence.getAndIncrement(), accessUnit),
+            keyframe,
+        )
         if (videoQueue.offer(frame)) return true
-        videoQueue.poll()
+        val nonIdr = videoQueue.firstOrNull { !it.keyframe }
+        if (nonIdr != null) {
+            videoQueue.remove(nonIdr)
+        } else if (!keyframe) {
+            return false
+        } else {
+            videoQueue.poll()
+        }
         return videoQueue.offer(frame)
+    }
+
+    fun sendControl(reason: Int, detail: String, waitForFlushMs: Long = 0): Boolean {
+        if (closed.get()) return false
+        val source = detail.toByteArray(Charsets.UTF_8)
+        val text = source.copyOfRange(0, source.size.coerceAtMost(1023))
+        val payload = ByteArray(1 + text.size)
+        payload[0] = reason.toByte()
+        text.copyInto(payload, 1)
+        val latch = if (waitForFlushMs > 0) CountDownLatch(1) else null
+        controlQueue.offer(ControlFrame(buildFrame(Protocol.MSG_REV_CONTROL, 0, 0, payload), latch))
+        return latch == null || try {
+            latch.await(waitForFlushMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     fun awaitClosed() {
@@ -99,7 +129,7 @@ class ReverseProtocolSession(
                 input.readFully(payload)
                 lastRxMs = SystemClock.elapsedRealtime()
                 when (type) {
-                    Protocol.MSG_PING -> controlQueue.put(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
+                    Protocol.MSG_PING -> controlQueue.put(ControlFrame(buildFrame(Protocol.MSG_PONG, 0, 0, payload)))
                     Protocol.MSG_PONG -> Unit
                     Protocol.MSG_REJECT -> return close("rejected by server")
                     Protocol.MSG_DISCONNECT -> return close("server disconnected")
@@ -114,9 +144,11 @@ class ReverseProtocolSession(
     private fun writerLoop() {
         try {
             while (!closed.get()) {
-                val frame = controlQueue.poll() ?: videoQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                val control = controlQueue.poll()
+                val frame = control?.bytes ?: videoQueue.poll(250, TimeUnit.MILLISECONDS)?.bytes ?: continue
                 output.write(frame)
                 output.flush()
+                control?.flushed?.countDown()
             }
         } catch (e: Exception) {
             close("write failed: ${e.message}")
@@ -130,7 +162,7 @@ class ReverseProtocolSession(
                 if (closed.get()) return
                 val now = System.currentTimeMillis()
                 val payload = ByteArray(8) { index -> (now ushr ((7 - index) * 8)).toByte() }
-                controlQueue.put(buildFrame(Protocol.MSG_PING, 0, 0, payload))
+                controlQueue.put(ControlFrame(buildFrame(Protocol.MSG_PING, 0, 0, payload)))
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()

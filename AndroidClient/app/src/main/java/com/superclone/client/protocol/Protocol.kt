@@ -19,6 +19,7 @@ object Protocol {
     const val MSG_VIDEO_FRAME = 0x10
     const val MSG_REV_VIDEO_FRAME = 0x11
     const val MSG_SELECT_DISPLAY = 0x12
+    const val MSG_REV_CONTROL = 0x13
     const val MSG_INPUT_EVENT = 0x20
     const val MSG_INPUT_BATCH = 0x21
     const val MSG_PING = 0x30
@@ -27,6 +28,11 @@ object Protocol {
 
     const val FLAG_VIDEO_CONFIG = 0x01     // payload starts with SPS/PPS and contains an IDR
     const val FLAG_VIDEO_SYNTHETIC = 0x80  // transport-test payload, do not decode
+
+    const val REV_STOP_PROJECTION_REVOKED = 1
+    const val REV_STOP_USER = 2
+    const val REV_STOP_ACTIVITY = 3
+    const val REV_STOP_CAPTURE_ERROR = 4
 
     const val FRAME_HEADER_TAIL = 6
     const val MAX_VIDEO_PAYLOAD = 8 * 1024 * 1024

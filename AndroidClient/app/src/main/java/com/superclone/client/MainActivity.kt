@@ -1,7 +1,12 @@
 package com.superclone.client
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -9,7 +14,9 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.media.projection.MediaProjectionManager
 import android.util.Log
 import android.text.InputType
 import android.view.Gravity
@@ -24,6 +31,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import com.superclone.client.connection.ConnectionManager
 import com.superclone.client.connection.ConnectionState
 import com.superclone.client.protocol.Protocol
@@ -40,6 +49,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var statusText: TextView
     private lateinit var displayButton: TextView
     private lateinit var displayMenu: LinearLayout
+    private lateinit var mirrorButton: TextView
     private val overlayHandler = Handler(Looper.getMainLooper())
     private val hideDisplayMenu = Runnable { displayMenu.visibility = View.GONE }
     // Local pen feedback. Front-buffered when the device supports it (the
@@ -51,6 +61,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var prefs: SharedPreferences
     private lateinit var pairingIdentity: PairingIdentity
     private var connectionManager: ConnectionManager? = null
+    private var reverseService: ReverseCaptureService? = null
+    private var reverseServiceBound = false
+    private var projectionRequestPending = false
+    private var pendingProjectionResult: Pair<Int, Intent>? = null
     @Volatile private var videoDecoder: VideoDecoder? = null
     @Volatile private var surfaceActive = false
     private val decoderLock = Any()
@@ -61,6 +75,52 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // Manager teardown blocks up to join(1500) - never on the UI thread (ANR).
     private val teardownExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "scln-teardown").apply { isDaemon = true }
+    }
+
+    private val reverseServiceListener = object : ReverseCaptureService.Listener {
+        override fun onCaptureState(active: Boolean, detail: String) {
+            if (!active && detail != "Mirror off") {
+                prefs.edit().putBoolean("mirror_to_pc", false).apply()
+            }
+            updateMirrorUi(active, detail)
+        }
+    }
+
+    private val reverseServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            reverseService = (binder as? ReverseCaptureService.LocalBinder)?.service
+            reverseServiceBound = reverseService != null
+            reverseService?.setListener(reverseServiceListener)
+            startPendingProjectionIfReady()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            reverseServiceBound = false
+            reverseService = null
+            updateMirrorUi(false, "Capture service disconnected")
+        }
+    }
+
+    private val capturePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        projectionRequestPending = false
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            prefs.edit().putBoolean("mirror_to_pc", false).apply()
+            updateMirrorUi(false, "Permission not granted")
+            return@registerForActivityResult
+        }
+        prefs.edit().putBoolean("mirror_to_pc", true).apply()
+        pendingProjectionResult = result.resultCode to data
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, ReverseCaptureService::class.java).apply {
+                action = ReverseCaptureService.ACTION_PREPARE
+            },
+        )
+        updateMirrorUi(false, "Starting...")
+        startPendingProjectionIfReady()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,6 +176,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         addDisplaySelector(root)
 
         setContentView(root)
+        bindService(
+            Intent(this, ReverseCaptureService::class.java),
+            reverseServiceConnection,
+            Context.BIND_AUTO_CREATE,
+        )
         enterImmersiveMode()
         requestHighestRefreshRate()
         surfaceView.holder.addCallback(this)
@@ -283,10 +348,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        if (isFinishing) {
+            reverseService?.stopCapture(Protocol.REV_STOP_ACTIVITY, "Tablet client closed")
+        }
+        reverseService?.setListener(null)
+        if (reverseServiceBound) {
+            try { unbindService(reverseServiceConnection) } catch (_: Exception) {}
+        }
+        reverseServiceBound = false
+        reverseService = null
         overlayHandler.removeCallbacks(hideDisplayMenu)
         inkFrontBuffer?.release()
         teardownExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun stopDecoder() {
@@ -598,12 +672,63 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         selector.addView(displayMenu)
 
+        mirrorButton = selectorText("Mirror to PC  OFF", compact = true).apply {
+            contentDescription = "Mirror tablet screen to PC"
+            setOnClickListener { toggleMirrorToPc() }
+        }
+        selector.addView(
+            mirrorButton,
+            LinearLayout.LayoutParams(dp(150), dp(44)).apply { topMargin = dp(8) },
+        )
+
         val layout = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.END,
         ).apply { setMargins(0, dp(24), dp(24), 0) }
         root.addView(selector, layout)
+    }
+
+    private fun toggleMirrorToPc() {
+        if (projectionRequestPending) return
+        val service = reverseService
+        if (service?.isCapturing == true) {
+            prefs.edit().putBoolean("mirror_to_pc", false).apply()
+            service.stopCapture(Protocol.REV_STOP_USER, "Stopped from Mirror to PC toggle")
+            return
+        }
+        projectionRequestPending = true
+        updateMirrorUi(false, "Waiting for permission...")
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    private fun startPendingProjectionIfReady() {
+        val service = reverseService ?: return
+        val pending = pendingProjectionResult ?: return
+        pendingProjectionResult = null
+        val started = service.startCapture(pending.first, pending.second)
+        if (!started) {
+            prefs.edit().putBoolean("mirror_to_pc", false).apply()
+            updateMirrorUi(false, "Capture failed")
+        }
+    }
+
+    private fun updateMirrorUi(active: Boolean, detail: String) {
+        runOnUiThread {
+            if (!::mirrorButton.isInitialized) return@runOnUiThread
+            mirrorButton.text = when {
+                active -> "Mirror to PC  ON"
+                detail.contains("Starting", ignoreCase = true) -> "Mirror to PC  ..."
+                detail.contains("permission", ignoreCase = true) -> "Mirror to PC  ..."
+                else -> "Mirror to PC  OFF"
+            }
+            mirrorButton.background = roundedBackground(
+                if (active) Color.argb(225, 24, 112, 76) else Color.argb(205, 28, 31, 37),
+                10f,
+            )
+            mirrorButton.contentDescription = "Mirror tablet screen to PC. $detail"
+        }
     }
 
     private fun selectorText(label: String, compact: Boolean) = TextView(this).apply {

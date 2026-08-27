@@ -1,0 +1,349 @@
+package com.superclone.client
+
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Surface
+import com.superclone.client.connection.ReverseConnectionManager
+import com.superclone.client.protocol.Protocol
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** MediaProjection -> surface AVC encoder -> independent reverse session. */
+class ReverseCapture(
+    private val projection: MediaProjection,
+    private val connectionManager: ReverseConnectionManager,
+    private val metrics: DisplayMetrics,
+    private val onStopped: (String) -> Unit,
+) {
+    private data class AvcLevelLimit(val value: Int, val maxFrameMbs: Int, val maxMbsPerSecond: Int)
+    private data class EncoderChoice(
+        val name: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Int,
+        val profile: Int,
+        val level: Int,
+    )
+
+    private val tag = "SuperClone_RevCapture"
+    private val running = AtomicBoolean(false)
+    private val stopRequested = AtomicBoolean(false)
+    private val callbackHandler = Handler(Looper.getMainLooper())
+    private val csdLock = Any()
+    private var cachedCsd = ByteArray(0)
+    @Volatile private var requestedGeneration = 0
+    private var handledGeneration = -1
+
+    private var encoder: MediaCodec? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var inputSurface: Surface? = null
+    private var drainThread: Thread? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            stop(
+                Protocol.REV_STOP_PROJECTION_REVOKED,
+                "MediaProjection permission was revoked by Android",
+                stopProjection = false,
+            )
+        }
+    }
+
+    val isRunning: Boolean get() = running.get()
+
+    /** Returns true only after encoder, callback, and VirtualDisplay are live. */
+    fun start(): Boolean {
+        if (!running.compareAndSet(false, true)) return false
+        stopRequested.set(false)
+        val choice = chooseEncoder() ?: return failStart("No AVC surface encoder supports 30 fps")
+        val codec = try {
+            MediaCodec.createByCodecName(choice.name)
+        } catch (e: Exception) {
+            return failStart("Cannot create ${choice.name}: ${e.message}")
+        }
+
+        try {
+            val format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                choice.width,
+                choice.height,
+            ).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, choice.bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, choice.fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, choice.fps)
+                setInteger(MediaFormat.KEY_PROFILE, choice.profile)
+                setInteger(MediaFormat.KEY_LEVEL, choice.level)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = codec.createInputSurface()
+            codec.start()
+            encoder = codec
+
+            // targetSdk 34 requires this callback before createVirtualDisplay().
+            projection.registerCallback(projectionCallback, callbackHandler)
+            virtualDisplay = projection.createVirtualDisplay(
+                "SuperClone-Reverse",
+                choice.width,
+                choice.height,
+                metrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                inputSurface,
+                null,
+                callbackHandler,
+            ) ?: throw IllegalStateException("createVirtualDisplay returned null")
+
+            drainThread = Thread({ drainLoop(codec) }, "scln-reverse-encoder-drain").apply {
+                isDaemon = true
+                start()
+            }
+            requestSyncFrame(codec)
+            Log.i(
+                tag,
+                "Started ${choice.name} ${choice.width}x${choice.height}@${choice.fps} " +
+                    "${choice.bitrate / 1_000_000.0}Mbit/s profile=${choice.profile} level=${choice.level}",
+            )
+            return true
+        } catch (e: Exception) {
+            try { codec.stop() } catch (_: Exception) {}
+            try { codec.release() } catch (_: Exception) {}
+            encoder = null
+            return failStart("Encoder/VirtualDisplay start failed: ${e.message}")
+        }
+    }
+
+    fun onSessionGeneration(generation: Int) {
+        requestedGeneration = generation
+    }
+
+    fun stop(
+        reasonCode: Int,
+        detail: String,
+        stopProjection: Boolean = true,
+    ) {
+        if (!running.compareAndSet(true, false)) return
+        stopRequested.set(true)
+        try { drainThread?.join(750) } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        drainThread = null
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
+        encoder = null
+        try { inputSurface?.release() } catch (_: Exception) {}
+        inputSurface = null
+        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+
+        // This is a separate socket, so the bounded control flush cannot stall pen input.
+        connectionManager.stop(reasonCode, detail)
+        if (stopProjection) {
+            try { projection.stop() } catch (_: Exception) {}
+        }
+        synchronized(csdLock) { cachedCsd = ByteArray(0) }
+        Log.i(tag, "Stopped: $detail")
+        callbackHandler.post { onStopped(detail) }
+    }
+
+    private fun failStart(detail: String): Boolean {
+        running.set(false)
+        stopRequested.set(true)
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { inputSurface?.release() } catch (_: Exception) {}
+        inputSurface = null
+        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        try { projection.stop() } catch (_: Exception) {}
+        Log.e(tag, detail)
+        return false
+    }
+
+    private fun drainLoop(codec: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        var bootstrapPending = true
+        var statStarted = android.os.SystemClock.elapsedRealtime()
+        var statFrames = 0
+        var statBytes = 0L
+        while (!stopRequested.get()) {
+            val generation = requestedGeneration
+            if (generation != handledGeneration) {
+                handledGeneration = generation
+                bootstrapPending = true
+                requestSyncFrame(codec)
+            }
+
+            val index = try {
+                codec.dequeueOutputBuffer(info, 10_000)
+            } catch (_: IllegalStateException) {
+                return
+            }
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                cacheCsdFromFormat(codec.outputFormat)
+                continue
+            }
+            if (index < 0) continue
+
+            try {
+                val buffer = codec.getOutputBuffer(index)
+                if (buffer == null || info.size <= 0) continue
+                val data = copyBuffer(buffer, info.offset, info.size)
+                val codecConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                if (codecConfig) {
+                    cacheCsd(data)
+                    continue
+                }
+
+                var payload = data
+                var flags = 0
+                if (keyframe && bootstrapPending) {
+                    val csd = synchronized(csdLock) { cachedCsd.copyOf() }
+                    if (csd.isNotEmpty()) payload = csd + data
+                    flags = Protocol.FLAG_VIDEO_CONFIG
+                }
+                val sent = connectionManager.sendVideo(payload, flags)
+                if (sent) {
+                    if (keyframe && bootstrapPending) bootstrapPending = false
+                    statFrames += 1
+                    statBytes += payload.size
+                } else if (keyframe && bootstrapPending) {
+                    requestSyncFrame(codec)
+                }
+
+                val now = android.os.SystemClock.elapsedRealtime()
+                val elapsed = now - statStarted
+                if (elapsed >= 5_000) {
+                    Log.i(
+                        tag,
+                        "${statFrames * 1000.0 / elapsed}fps " +
+                            "${statBytes * 8.0 / elapsed / 1000.0}Mbit/s session=${connectionManager.hasSession}",
+                    )
+                    statStarted = now
+                    statFrames = 0
+                    statBytes = 0
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Drain error: ${e.message}")
+            } finally {
+                try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun cacheCsdFromFormat(format: MediaFormat) {
+        val chunks = ArrayList<ByteArray>()
+        for (key in arrayOf("csd-0", "csd-1")) {
+            format.getByteBuffer(key)?.let { chunks.add(normalizeCsd(readRemaining(it))) }
+        }
+        if (chunks.isNotEmpty()) synchronized(csdLock) { cachedCsd = chunks.reduce { a, b -> a + b } }
+    }
+
+    private fun cacheCsd(bytes: ByteArray) {
+        synchronized(csdLock) { cachedCsd = normalizeCsd(bytes) }
+    }
+
+    private fun normalizeCsd(bytes: ByteArray): ByteArray {
+        val annexB = bytes.size >= 4 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() &&
+            ((bytes[2] == 0.toByte() && bytes[3] == 1.toByte()) || bytes[2] == 1.toByte())
+        return if (annexB) bytes else byteArrayOf(0, 0, 0, 1) + bytes
+    }
+
+    private fun copyBuffer(buffer: ByteBuffer, offset: Int, size: Int): ByteArray {
+        val copy = buffer.duplicate()
+        copy.position(offset)
+        copy.limit(offset + size)
+        return ByteArray(size).also { copy.get(it) }
+    }
+
+    private fun readRemaining(buffer: ByteBuffer): ByteArray {
+        val copy = buffer.duplicate()
+        return ByteArray(copy.remaining()).also { copy.get(it) }
+    }
+
+    private fun requestSyncFrame(codec: MediaCodec) {
+        try {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            })
+        } catch (e: Exception) {
+            Log.w(tag, "IDR request failed: ${e.message}")
+        }
+    }
+
+    private fun chooseEncoder(): EncoderChoice? {
+        val sizes = arrayOf(
+            1280 to 800,
+            1280 to 720,
+            1152 to 720,
+            1024 to 640,
+            960 to 600,
+            960 to 540,
+            854 to 480,
+        )
+        val levelLimits = arrayOf(
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1620, 40500),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel31, 3600, 108000),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel32, 5120, 216000),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8192, 245760),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8192, 245760),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8704, 522240),
+        )
+        val profiles = intArrayOf(
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+            MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+        )
+        for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+            if (!info.isEncoder || !info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) continue
+            val caps = try { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) } catch (_: Exception) { continue }
+            if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
+            val video = caps.videoCapabilities
+            for ((candidateWidth, candidateHeight) in sizes) {
+                val width = candidateWidth / video.widthAlignment * video.widthAlignment
+                val height = candidateHeight / video.heightAlignment * video.heightAlignment
+                if (!video.areSizeAndRateSupported(width, height, 30.0)) continue
+                val mbFrame = ((width + 15) / 16) * ((height + 15) / 16)
+                val mbSecond = mbFrame * 30
+                val supported = caps.profileLevels.toList()
+                var chosenProfile = 0
+                var chosenLevel = 0
+                for (profile in profiles) {
+                    val levels = supported.filter { it.profile == profile }.map { it.level }.toSet()
+                    val fit = levelLimits.firstOrNull {
+                        it.maxFrameMbs >= mbFrame && it.maxMbsPerSecond >= mbSecond && levels.contains(it.value)
+                    }
+                    if (fit != null) {
+                        chosenProfile = profile
+                        chosenLevel = fit.value
+                        break
+                    }
+                }
+                if (chosenLevel == 0) continue
+                val bitrate = 6_000_000.coerceIn(
+                    video.bitrateRange.lower,
+                    video.bitrateRange.upper,
+                )
+                return EncoderChoice(info.name, width, height, 30, bitrate, chosenProfile, chosenLevel)
+            }
+        }
+        return null
+    }
+}
