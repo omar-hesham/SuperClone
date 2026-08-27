@@ -79,6 +79,30 @@ static BOOL WINAPI ConsoleHandler(DWORD signal) {
     return FALSE;
 }
 
+// Resolution for the control-agent dex (K1b live channel):
+//   1) <exeDir>\ControlAgent\classes.dex            (deployment layout, preferred)
+//   2) <repo>\...\ControlAgent\build\classes.dex    (repo build output; same
+//      walker the K1a --test-control proof uses)
+// Returns "" if neither is found.
+static std::wstring ResolveControlDex() {
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring dir(exePath);
+    const size_t sl = dir.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) dir = dir.substr(0, sl);
+    const std::wstring beside = dir + L"\\ControlAgent\\classes.dex";
+    if (GetFileAttributesW(beside.c_str()) != INVALID_FILE_ATTRIBUTES) return beside;
+    std::wstring up = dir;
+    for (int i = 0; i < 6; ++i) {
+        const std::wstring cand = up + L"\\ControlAgent\\build\\classes.dex";
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        const size_t p = up.find_last_of(L"\\/");
+        if (p == std::wstring::npos) break;
+        up = up.substr(0, p);
+    }
+    return L"";
+}
+
 int main(int argc, char* argv[]) {
     bool testPattern = false;
     bool testReverseSink = false;
@@ -407,6 +431,18 @@ int main(int argc, char* argv[]) {
     reverseSink.SetIdrRequester([&connectionMgr] {
         connectionMgr.SendReverseControl(0x10, "");
     });
+
+    // K1b live control channel. Lazily started the first time a reverse mirror
+    // session becomes active (see main loop); stops with the mirror. A single
+    // ControlChannel is shared with the renderer's mouse sink.
+    superclone::ControlChannel liveControl;
+    bool liveControlStarted = false;
+    std::wstring liveControlDex;
+    reverseSink.SetPointerSink([&liveControl, &liveControlStarted](
+            uint8_t type, float nx, float ny, float pressure, bool stylus) {
+        if (liveControlStarted && liveControl.IsConnected())
+            liveControl.SendPointer(type, nx, ny, pressure, stylus);
+    });
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
     if (capturePipeline) {
@@ -483,6 +519,7 @@ int main(int argc, char* argv[]) {
     connectionMgr.SetTransportPolicy(appliedTransportPolicy);
 
     AdbTransportManager adbMgr;
+    std::string lastDeviceSerial;   // serial of the last Ready USB device
     if (noUsb) {
         std::cout << "[adb] --no-usb: not installing a reverse tunnel; "
                      "clients must reach the Wi-Fi listener" << std::endl;
@@ -490,7 +527,9 @@ int main(int argc, char* argv[]) {
     else if (adbMgr.Initialize()) {
         std::wcout << L"[adb] using " << adbMgr.AdbPath() << std::endl;
         adbMgr.Start(8080 /*tablet-side port*/, connectionMgr.UsbPort(),
-            [](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
+            [&lastDeviceSerial](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
+                if (ev == AdbTransportManager::DeviceEvent::Ready && !serial.empty())
+                    lastDeviceSerial = serial;
                 const char* name = "?";
                 switch (ev) {
                 case AdbTransportManager::DeviceEvent::AdbMissing:    name = "ADB-MISSING"; break;
@@ -640,6 +679,34 @@ int main(int argc, char* argv[]) {
                 reverseConnected,
                 reverseConnected ? "" : "Reverse session disconnected");
             reverseSessionWasConnected = reverseConnected;
+        }
+
+        // K1b: lazily bring up the live control channel with the mirror. The
+        // reverse window's mouse is already wired to liveControl via the sink
+        // above. Stop it the moment the mirror drops so the agent is not left
+        // running on the device.
+        if (reverseConnected && !liveControlStarted) {
+            std::wstring adbPath = adbMgr.AdbPath();
+            if (!adbPath.empty()) {
+                if (liveControlDex.empty()) liveControlDex = ResolveControlDex();
+                if (liveControlDex.empty()) {
+                    std::cerr << "[control] no ControlAgent dex found - mouse control disabled"
+                              << std::endl;
+                } else {
+                    const std::string serial = lastDeviceSerial;
+                    if (liveControl.Start(adbPath, serial, liveControlDex)) {
+                        liveControlStarted = true;
+                        std::cout << "[control] live channel started (mirror on)" << std::endl;
+                    } else {
+                        std::cerr << "[control] live channel failed to start" << std::endl;
+                    }
+                }
+            }
+        }
+        if (!reverseConnected && liveControlStarted) {
+            liveControl.Stop();
+            liveControlStarted = false;
+            std::cout << "[control] live channel stopped (mirror off)" << std::endl;
         }
         if (testReverseSink && reverseGate.Finished()) {
             g_Running = false;
@@ -1044,6 +1111,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "SuperClone Server stopping..." << std::endl;
     reverseGate.Stop();
+    if (liveControlStarted) { liveControl.Stop(); liveControlStarted = false; }
     adbMgr.Stop();          // removes only our own reverse mapping
     timeEndPeriod(1);
     connectionMgr.Stop();
