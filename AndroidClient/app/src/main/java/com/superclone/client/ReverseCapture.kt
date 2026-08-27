@@ -326,9 +326,14 @@ class ReverseCapture(
                 var chosenProfile = 0
                 var chosenLevel = 0
                 for (profile in profiles) {
-                    val levels = supported.filter { it.profile == profile }.map { it.level }.toSet()
+                    // profileLevels advertises the MAXIMUM level per profile, not an
+                    // enumeration - Huawei reports High/5.1 only, so asking whether
+                    // the list "contains" 3.1 rejected an encoder that does 3.1 fine.
+                    // AVC level constants increase monotonically, so <= max is the test.
+                    val maxLevel = supported.filter { it.profile == profile }
+                        .maxOfOrNull { it.level } ?: continue
                     val fit = levelLimits.firstOrNull {
-                        it.maxFrameMbs >= mbFrame && it.maxMbsPerSecond >= mbSecond && levels.contains(it.value)
+                        it.maxFrameMbs >= mbFrame && it.maxMbsPerSecond >= mbSecond && it.value <= maxLevel
                     }
                     if (fit != null) {
                         chosenProfile = profile
