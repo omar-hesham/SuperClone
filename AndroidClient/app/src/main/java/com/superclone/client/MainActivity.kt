@@ -83,6 +83,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!active && detail != "Mirror off") {
                 prefs.edit().putBoolean("mirror_to_pc", false).apply()
             }
+            // "Tablet -> PC" is a pure mirror mode: while the tablet is capturing
+            // its own screen we must get the SuperClone activity out of the way so
+            // MediaProjection mirrors the real tablet UI (launcher/apps), not the
+            // PC's forward video fed back to it - that is what the PC sees and
+            // drives. The capture is owned by the foreground ReverseCaptureService,
+            // so it keeps running while this activity is backgrounded. When the
+            // mirror stops we come back to the front for normal PC -> Tablet drawing.
+            runOnUiThread {
+                if (active) moveTaskToBack(true)
+                else bringActivityToForeground()
+            }
             // Keep the PC dashboard radio in sync: report true capture state.
             connectionManager?.sendMirrorStatus(if (active) 1 else 0)
             updateMirrorUi(active, detail)
