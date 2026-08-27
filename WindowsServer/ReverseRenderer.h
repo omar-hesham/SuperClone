@@ -5,6 +5,7 @@
 #include <d3d11_4.h>
 #include <dxgi.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -38,6 +39,8 @@ private:
     bool EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight);
     void Resize(UINT width, UINT height);
     void MoveOffForbiddenMonitor();
+    bool SampleNearBlack(ID3D11Texture2D* texture, UINT subresource, UINT width, UINT height);
+    void DrawDrmNotice();
 
     HINSTANCE m_Instance = nullptr;
     HWND m_Window = nullptr;
@@ -57,10 +60,17 @@ private:
     bool m_Visible = false;
     bool m_Disconnected = false;
     bool m_Moving = false;
+    bool m_DrmBlack = false;
+    bool m_DrmNearBlack = false;
     std::string m_DisconnectReason = "Tablet disconnected";
     std::mutex m_MonitorMutex;
     std::wstring m_ForbiddenMonitor;
     std::atomic<uint64_t> m_Presented{ 0 };
+    ID3D11Texture2D* m_DrmStaging = nullptr;
+    UINT m_DrmStagingW = 0;
+    UINT m_DrmStagingH = 0;
+    std::chrono::steady_clock::time_point m_BlackSince{};
+    std::chrono::steady_clock::time_point m_LastDrmCheck{};
 };
 
 } // namespace superclone

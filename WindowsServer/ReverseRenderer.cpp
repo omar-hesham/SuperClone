@@ -283,13 +283,90 @@ bool ReverseRenderer::PresentNv12(
         MoveOffForbiddenMonitor();
         m_Visible = true;
     }
+
+    // Honest DRM notice: MediaProjection delivers protected content as pure
+    // black (by design; no secure flag exists). If near-total black persists
+    // while frames keep arriving, overlay a notice instead of a confusing
+    // black rectangle. Conservative (>= 98% of a coarse luma grid below 16) to
+    // avoid false positives on merely dark scenes. Notice only - no bypass.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_LastDrmCheck >= std::chrono::milliseconds(150)) {
+        m_LastDrmCheck = now;
+        m_DrmNearBlack = SampleNearBlack(texture, subresource, sourceWidth, sourceHeight);
+        if (m_DrmNearBlack) {
+            if (m_BlackSince.time_since_epoch().count() == 0) m_BlackSince = now;
+            if (!m_DrmBlack && now - m_BlackSince >= std::chrono::milliseconds(1000)) {
+                m_DrmBlack = true;
+            }
+        } else {
+            m_BlackSince = {};
+            if (m_DrmBlack) m_DrmBlack = false;
+        }
+    }
+    if (m_DrmBlack) DrawDrmNotice();
+
     ++m_Presented;
     return true;
+}
+
+bool ReverseRenderer::SampleNearBlack(
+        ID3D11Texture2D* texture, UINT subresource, UINT width, UINT height) {
+    if (!texture || width == 0 || height == 0) return false;
+    if (!m_DrmStaging || m_DrmStagingW != width || m_DrmStagingH != height) {
+        ReleaseCom(m_DrmStaging);
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(m_Device->CreateTexture2D(&desc, nullptr, &m_DrmStaging))) return false;
+        m_DrmStagingW = width;
+        m_DrmStagingH = height;
+    }
+    m_Context->CopySubresourceRegion(m_DrmStaging, 0, 0, 0, 0, texture, subresource, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(m_Context->Map(m_DrmStaging, 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    const uint8_t* y = static_cast<const uint8_t*>(mapped.pData);
+    const UINT stride = mapped.RowPitch;
+    const UINT step = 16;
+    UINT total = 0;
+    UINT dark = 0;
+    for (UINT yy = 0; yy < height; yy += step) {
+        const uint8_t* row = y + size_t(yy) * stride;
+        for (UINT xx = 0; xx < width; xx += step) {
+            ++total;
+            if (row[xx] < 16) ++dark;
+        }
+    }
+    m_Context->Unmap(m_DrmStaging, 0);
+    if (total == 0) return false;
+    return (dark * 100) >= (total * 98);
+}
+
+void ReverseRenderer::DrawDrmNotice() {
+    if (!m_Window) return;
+    HDC dc = GetDC(m_Window);
+    if (!dc) return;
+    RECT client{};
+    GetClientRect(m_Window, &client);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(224, 228, 235));
+    const std::wstring text = L"Protected content (DRM) cannot be mirrored";
+    DrawTextW(dc, text.c_str(), -1, &client,
+              DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+    ReleaseDC(m_Window, dc);
 }
 
 void ReverseRenderer::ShowDisconnected(const std::string& reason) {
     if (!m_Window || !m_Visible) return;
     m_Disconnected = true;
+    m_DrmBlack = false;
+    m_DrmNearBlack = false;
+    m_BlackSince = {};
     m_DisconnectReason = reason.empty() ? "Tablet disconnected" : reason;
     InvalidateRect(m_Window, nullptr, TRUE);
     UpdateWindow(m_Window);
@@ -351,6 +428,7 @@ void ReverseRenderer::Shutdown() {
     ReleaseCom(m_VideoDevice);
     ReleaseCom(m_RenderTarget);
     ReleaseCom(m_BackBuffer);
+    ReleaseCom(m_DrmStaging);
     ReleaseCom(m_SwapChain);
     ReleaseCom(m_Context);
     ReleaseCom(m_Device);
