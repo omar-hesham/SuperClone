@@ -246,6 +246,7 @@ int main(int argc, char* argv[]) {
         while (g_Running) {
             if (displayAutoVirtual) {
                 std::wstring adapterName;
+                CaptureManager::RestoreVirtualNativeMode();
                 const int virtualIndex = CaptureManager::FindVirtualDisplayIndex(&adapterName);
                 if (virtualIndex >= 0) {
                     displayIndex = UINT(virtualIndex);
@@ -487,6 +488,7 @@ int main(int argc, char* argv[]) {
                 }
                 if (!back && chosen == 0) {
                     displayAutoVirtual = true;
+                    CaptureManager::RestoreVirtualNativeMode();
                     const int vi = CaptureManager::FindVirtualDisplayIndex(nullptr);
                     if (vi >= 0) {
                         displayIndex = UINT(vi);

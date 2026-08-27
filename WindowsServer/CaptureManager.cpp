@@ -137,6 +137,71 @@ int CaptureManager::FindVirtualDisplayIndex(std::wstring* adapterNameOut) {
     return result;
 }
 
+bool CaptureManager::RestoreVirtualNativeMode() {
+    // Locate the virtual output's \\.\DISPLAYn name with the same enumeration
+    // FindVirtualDisplayIndex uses, so both always agree on which display
+    // "the virtual one" is.
+    WCHAR name[32]{};
+    {
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return false;
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT a = 0; !name[0] && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+            DXGI_ADAPTER_DESC1 ad{};
+            adapter->GetDesc1(&ad);
+            const bool virtualAdapter = AdapterIsVirtual(ad.Description);
+            IDXGIOutput* output = nullptr;
+            for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+                DXGI_OUTPUT_DESC desc{};
+                output->GetDesc(&desc);
+                output->Release();
+                if (!desc.AttachedToDesktop) continue;
+                if (virtualAdapter || OutputIsVirtualMonitor(desc.DeviceName)) {
+                    wcsncpy_s(name, desc.DeviceName, _TRUNCATE);
+                    break;
+                }
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    if (!name[0]) return false;
+
+    DEVMODEW current{};
+    current.dmSize = sizeof(current);
+    if (!EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &current)) return false;
+
+    DEVMODEW best{};
+    best.dmSize = sizeof(best);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    for (DWORD i = 0; EnumDisplaySettingsW(name, i, &mode); ++i) {
+        const DWORD area = mode.dmPelsWidth * mode.dmPelsHeight;
+        const DWORD bestArea = best.dmPelsWidth * best.dmPelsHeight;
+        if (area > bestArea ||
+            (area == bestArea && mode.dmDisplayFrequency > best.dmDisplayFrequency)) {
+            best = mode;
+        }
+    }
+    if (best.dmPelsWidth == 0) return false;
+    if (current.dmPelsWidth == best.dmPelsWidth &&
+        current.dmPelsHeight == best.dmPelsHeight) {
+        return true;   // already native
+    }
+
+    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    if (ChangeDisplaySettingsExW(name, &best, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+        return false;
+    }
+    char n[32]{};
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, n, sizeof(n) - 1, nullptr, nullptr);
+    std::cout << "[display] " << n << " was at " << current.dmPelsWidth << "x"
+              << current.dmPelsHeight << " - restored native "
+              << best.dmPelsWidth << "x" << best.dmPelsHeight
+              << " @" << best.dmDisplayFrequency << "Hz" << std::endl;
+    return true;
+}
+
 int CaptureManager::FindPhysicalDisplayIndex(UINT physicalOrdinal) {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return -1;
@@ -191,7 +256,7 @@ bool CaptureManager::OutputExists(const WCHAR* targetName) {
 
 bool CaptureManager::OutputLost() const {
     if (m_DeskDupl || m_DeviceName.empty()) return false;
-    return !OutputExists(m_DeviceName.c_str());
+    return m_ModeChanged || !OutputExists(m_DeviceName.c_str());
 }
 
 std::vector<std::string> CaptureManager::DescribeOutputs() {
@@ -511,8 +576,26 @@ ID3D11Texture2D* CaptureManager::AcquireLatestFrame(UINT timeoutMs) {
         return nullptr; // no new frame
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
-        // Mode change / secure desktop: recreate only the duplication - the
-        // D3D device is shared with the encoder and must survive.
+        // Secure desktop and friends: recreate only the duplication - the
+        // D3D device is shared with the encoder and must survive. But when
+        // the output's MODE changed, recreating would acquire frames at the
+        // new size into textures sized for the old one (CopyResource then
+        // silently does nothing - measured as capture collapsing to ~0/s).
+        // Drop the duplication and report the output lost so the owner runs
+        // the full rebuild, which also restores the native mode.
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!m_DeviceName.empty() &&
+            EnumDisplaySettingsW(m_DeviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+            (dm.dmPelsWidth != m_Width || dm.dmPelsHeight != m_Height)) {
+            std::cerr << "[capture] output mode changed to " << dm.dmPelsWidth
+                      << "x" << dm.dmPelsHeight << " (was " << m_Width << "x"
+                      << m_Height << ") - requesting full rebuild" << std::endl;
+            m_DeskDupl->Release();
+            m_DeskDupl = nullptr;
+            m_ModeChanged = true;
+            return nullptr;
+        }
         std::cerr << "[capture] duplication access lost, recreating" << std::endl;
         CreateDuplication();
         return nullptr;
@@ -552,6 +635,7 @@ bool CaptureManager::RefreshCursorOnly() {
 }
 
 void CaptureManager::Cleanup() {
+    m_ModeChanged = false;
     m_Cursor.Release();
     if (m_ComposedTex) { m_ComposedTex->Release(); m_ComposedTex = nullptr; }
     if (m_CopyTex) { m_CopyTex->Release(); m_CopyTex = nullptr; }

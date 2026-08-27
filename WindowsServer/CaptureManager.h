@@ -37,6 +37,10 @@ public:
     // (Amyuni usbmmIdd, spacedesk, SuperDisplay, IddCx-class, ...), or -1 when
     // only physical monitors are attached. Optionally reports the adapter name.
     static int FindVirtualDisplayIndex(std::wstring* adapterNameOut = nullptr);
+    // Topology changes knock the virtual display down to a lesser mode (seen
+    // live: 2456x1600 -> 1640x1068, which the tablet then upscales). Put it
+    // back on its largest advertised mode; a no-op when already there.
+    static bool RestoreVirtualNativeMode();
     // Returns the global display index of physical screen ordinal (0 = Screen
     // 1), using the exact ListOutputs enumeration and skipping virtual outputs.
     static int FindPhysicalDisplayIndex(UINT physicalOrdinal);
@@ -95,6 +99,7 @@ private:
     UINT m_AdapterOutput = 0;   // output index within m_Adapter
     ID3D11Texture2D* m_CopyTex = nullptr;      // pristine desktop, no cursor
     ID3D11Texture2D* m_ComposedTex = nullptr;  // pristine + cursor: what we encode
+    bool m_ModeChanged = false;   // output mode changed under a live duplication
     UINT m_Width = 0;
     UINT m_Height = 0;
     UINT m_OutputIndex = 0;
