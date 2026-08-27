@@ -58,6 +58,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="CaptureManager.cpp" />
+    <ClCompile Include="ControlChannel.cpp" />
     <ResourceCompile Include="app.rc" />
     <ClCompile Include="AppUi.cpp" />
     <ClCompile Include="Settings.cpp" />
@@ -77,6 +78,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CaptureManager.h" />
+    <ClInclude Include="ControlChannel.h" />
     <ClInclude Include="AppUi.h" />
     <ClInclude Include="CompositionPin.h" />
     <ClInclude Include="StatusBoard.h" />

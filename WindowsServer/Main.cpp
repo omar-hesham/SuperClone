@@ -13,6 +13,7 @@
 #include "ReverseVideoSink.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
+#include "ControlChannel.h"
 #include "AppUi.h"
 #include "StatusBoard.h"
 #include "Settings.h"
@@ -98,6 +99,10 @@ int main(int argc, char* argv[]) {
     // than the UI, which is every debugging session in this project so far.
     bool consoleOnly = false;
     bool listEncoders = false;
+    // Hidden K1a proof hook: spins up the persistent injection agent and runs a
+    // scripted DRAG so the orchestrator can watch a real swipe on the tablet.
+    bool testControl = false;
+    std::string controlDexPath;   // --control-dex <abs path> (else resolved from exe)
     bool qualityFromFlag = false;
     bool displayFromFlag = false;
     UINT displayIndex = 0;
@@ -127,6 +132,10 @@ int main(int argc, char* argv[]) {
         else if (std::strcmp(argv[i], "--no-usb") == 0) noUsb = true;
         else if (std::strcmp(argv[i], "--console") == 0) consoleOnly = true;
         else if (std::strcmp(argv[i], "--list-encoders") == 0) listEncoders = true;
+        else if (std::strcmp(argv[i], "--test-control") == 0) testControl = true;
+        else if (std::strcmp(argv[i], "--control-dex") == 0 && i + 1 < argc) {
+            controlDexPath = argv[++i];
+        }
         else if (std::strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
             if (std::strcmp(v, "hevc") == 0 || std::strcmp(v, "h265") == 0) {
@@ -516,6 +525,89 @@ int main(int argc, char* argv[]) {
             std::cerr << "[reverse-gate-final] FAIL could not start" << std::endl;
             g_Running = false;
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // K1a hidden proof hook: persistent injection agent + scripted DRAG.
+    // Runs after adb is up. Pushes the agent dex, launches it on the device,
+    // forwards a local port, then injects a continuous swipe so the
+    // orchestrator can watch a real gesture on the tablet. Exits cleanly after.
+    // ---------------------------------------------------------------------
+    if (testControl) {
+        std::wstring dexArg;
+        if (!controlDexPath.empty()) {
+            dexArg = std::wstring(controlDexPath.begin(), controlDexPath.end());
+        } else {
+            // Resolve ControlAgent/build/classes.dex by walking up from the exe
+            // (build output dir depth varies: Debug/ x64/Debug/ ...).
+            wchar_t exePath[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            std::wstring dir(exePath);
+            const size_t sl0 = dir.find_last_of(L"\\/");
+            if (sl0 != std::wstring::npos) dir = dir.substr(0, sl0);
+            for (int up = 0; up < 6; ++up) {
+                const std::wstring cand = dir + L"\\ControlAgent\\build\\classes.dex";
+                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    dexArg = cand;
+                    break;
+                }
+                const size_t p = dir.find_last_of(L"\\/");
+                if (p == std::wstring::npos) break;
+                dir = dir.substr(0, p);
+            }
+            if (dexArg.empty()) {
+                std::cerr << "[control] could not auto-locate classes.dex; "
+                             "pass --control-dex <path>" << std::endl;
+                WSACleanup();
+                return -1;
+            }
+        }
+
+        std::wstring adbPath = adbMgr.AdbPath();
+        if (adbPath.empty() && !adbMgr.Initialize()) {
+            std::cerr << "[control] adb unavailable - cannot run --test-control" << std::endl;
+            WSACleanup();
+            return -1;
+        }
+
+        std::cout << "[control] === K1a proof: persistent injection agent ===" << std::endl;
+        superclone::ControlChannel chan;
+        if (!chan.Start(adbPath, "", dexArg)) {
+            std::cerr << "[control] FAILED to start ControlChannel" << std::endl;
+            WSACleanup();
+            return -1;
+        }
+
+        std::cout << "[control] performing scripted DRAG: DOWN(0.5,0.3) -> "
+                     "20x MOVE -> UP(0.5,0.8)" << std::endl;
+        const int N = 20;
+        const int stepMs = 400 / N;
+
+        std::cout << "[control] DOWN (0.50, 0.30) pressure=1.0 touch" << std::endl;
+        chan.SendPointer(0, 0.50f, 0.30f, 1.0f, false);
+        Sleep(20);
+
+        for (int i = 1; i <= N; ++i) {
+            const float t = float(i) / float(N);
+            const float x = 0.50f;
+            const float y = 0.30f + (0.80f - 0.30f) * t;
+            chan.SendPointer(1, x, y, 1.0f, false);
+            std::cout << "[control] MOVE " << i << "/" << N
+                      << " (" << x << ", " << y << ")" << std::endl;
+            Sleep(stepMs);
+        }
+
+        std::cout << "[control] UP (0.50, 0.80) pressure=0.0" << std::endl;
+        chan.SendPointer(2, 0.50f, 0.80f, 0.0f, false);
+        Sleep(200);
+
+        std::cout << "[control] DRAG complete - stopping channel" << std::endl;
+        chan.Stop();
+        std::cout << "[control] === K1a proof done (exit) ===" << std::endl;
+        adbMgr.Stop();
+        timeEndPeriod(1);
+        WSACleanup();
+        return 0;
     }
 
     uint32_t syntheticSeq = 0;
