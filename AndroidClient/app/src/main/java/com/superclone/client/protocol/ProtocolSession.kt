@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class ProtocolSession(
     private val socket: Socket,
+    private val identity: PairingIdentity,
+    private val isUsb: Boolean,
     private val onVideoFrame: (flags: Int, seq: Long, payload: ByteArray) -> Unit
 ) {
     private val tag = "SuperClone_Session"
@@ -73,48 +75,15 @@ class ProtocolSession(
     /** Blocking HELLO/HELLO_ACK exchange with a 5s deadline. */
     fun handshake(width: Int, height: Int, fps: Int): Boolean {
         return try {
-            socket.soTimeout = 5000
-
-            val hello = ByteArray(Protocol.HELLO_SIZE)
-            writeInt(hello, 0, Protocol.MAGIC)
-            hello[4] = Protocol.VER_MAJOR.toByte()
-            hello[5] = Protocol.VER_MINOR.toByte()
-            hello[6] = Protocol.ROLE_CLIENT.toByte()
-            hello[7] = Protocol.CODEC_AVC.toByte()
-            writeShort(hello, 8, width)
-            writeShort(hello, 10, height)
-            hello[12] = fps.toByte()
-
-            writeFrame(Protocol.MSG_HELLO, 0, 0, hello)
-            output.flush()
-
-            val frameLen = input.readInt()
-            if (frameLen < Protocol.FRAME_HEADER_TAIL) return false
-            val type = input.readUnsignedByte()
-            input.readUnsignedByte() // flags
-            input.readInt()          // seq
-            val payloadLen = frameLen - Protocol.FRAME_HEADER_TAIL
-            if (payloadLen > Protocol.MAX_CTRL_PAYLOAD) return false
-            val payload = ByteArray(payloadLen)
-            input.readFully(payload)
-
-            if (type == Protocol.MSG_REJECT) {
-                Log.w(tag, "Server rejected session, reason=${if (payload.isNotEmpty()) payload[0].toInt() else -1}")
-                return false
-            }
-            if (type != Protocol.MSG_HELLO_ACK || payload.size != Protocol.HELLO_ACK_SIZE) return false
-
-            negotiatedCodec = payload[2].toInt() and 0xFF
-            negotiatedFps = payload[3].toInt() and 0xFF
-            val streamWidth = readShort(payload, 4)
-            val streamHeight = readShort(payload, 6)
-            if (!Protocol.isValidVideoSize(streamWidth, streamHeight)) return false
-            negotiatedWidth = streamWidth
-            negotiatedHeight = streamHeight
-            heartbeatMs = readShort(payload, 8).toLong()
-            deadMs = readShort(payload, 10).toLong()
-
-            socket.soTimeout = 0 // watchdog owns liveness from here on
+            val result = performClientHandshake(
+                socket, input, output, identity, isUsb, Protocol.ROLE_FORWARD,
+                width, height, fps) ?: return false
+            negotiatedCodec = result.codec
+            negotiatedFps = result.fps
+            negotiatedWidth = result.width
+            negotiatedHeight = result.height
+            heartbeatMs = result.heartbeatMs
+            deadMs = result.deadMs
             lastRxMs = SystemClock.elapsedRealtime()
             Log.d(tag, "Handshake OK: ${negotiatedWidth}x${negotiatedHeight}@${negotiatedFps} codec=$negotiatedCodec, hb=$heartbeatMs/$deadMs")
             true
@@ -198,7 +167,7 @@ class ProtocolSession(
                 val flags = input.readUnsignedByte()
                 val seq = input.readInt().toLong() and 0xFFFFFFFFL
                 val payloadLen = frameLen - Protocol.FRAME_HEADER_TAIL
-                val maxLen = if (type == Protocol.MSG_VIDEO_FRAME) Protocol.MAX_VIDEO_PAYLOAD else Protocol.MAX_CTRL_PAYLOAD
+                val maxLen = if (type == Protocol.MSG_VIDEO_FRAME || type == Protocol.MSG_REV_VIDEO_FRAME) Protocol.MAX_VIDEO_PAYLOAD else Protocol.MAX_CTRL_PAYLOAD
                 if (payloadLen > maxLen) { close("oversized frame"); return }
                 val payload = ByteArray(payloadLen)
                 input.readFully(payload)
@@ -210,6 +179,7 @@ class ProtocolSession(
                     // a slow-but-alive link reaped by the server's 3s dead-timer.
                     Protocol.MSG_PING -> enqueueControl(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
                     Protocol.MSG_PONG -> {}
+                    Protocol.MSG_REV_VIDEO_FRAME -> { close("reverse video on forward session"); return }
                     Protocol.MSG_REJECT -> { close("rejected by server"); return }
                     Protocol.MSG_DISCONNECT -> { close("server disconnected"); return }
                     else -> { close("unknown message type $type"); return }

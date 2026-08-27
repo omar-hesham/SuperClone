@@ -1,5 +1,7 @@
 #include "ConnectionManager.h"
 #include "../StatusBoard.h"
+#include "../Settings.h"
+#include <algorithm>
 #include <iostream>
 
 namespace superclone {
@@ -33,10 +35,17 @@ SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, ui
 }
 
 bool ConnectionManager::Start(const Config& config, InputCallback onInput,
-                              DisplayCallback onDisplay, StateCallback onState) {
+                              DisplayCallback onDisplay, ReverseVideoCallback onReverseVideo,
+                              StateCallback onState) {
+    const PairingToken token = settings::PairingToken();
+    if (std::all_of(token.begin(), token.end(), [](uint8_t byte) { return byte == 0; })) {
+        if (onState) onState("FATAL: could not create pairing token");
+        return false;
+    }
     m_Config = config;
     m_OnInput = std::move(onInput);
     m_OnDisplay = std::move(onDisplay);
+    m_OnReverseVideo = std::move(onReverseVideo);
     m_OnState = std::move(onState);
 
     // USB listener: loopback only. Preferred port first, dynamic on conflict.
@@ -76,12 +85,12 @@ void ConnectionManager::Stop() {
     if (m_UsbAcceptThread.joinable()) m_UsbAcceptThread.join();
     if (m_WifiAcceptThread.joinable()) m_WifiAcceptThread.join();
 
-    std::shared_ptr<ProtocolSession> active;
+    std::vector<std::shared_ptr<ProtocolSession>> sessions;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
-        active = std::move(m_Active);
+        sessions = TakeAllLocked();
     }
-    if (active) active->Close("server shutting down");
+    for (const auto& session : sessions) session->Close("server shutting down");
 
     // Drain detached handshake threads (their deadline is 5s) so none of them
     // touches this object after Stop() returns.
@@ -124,32 +133,34 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
         hsHeight = m_Config.height;
         hsFps = m_Config.fps;
     }
-    if (!session->RunServerHandshake(hsWidth, hsHeight, hsFps)) {
+    const PairingToken pairingToken = settings::PairingToken();
+    if (!session->ReadServerHello(pairingToken)) {
         if (m_Running && m_OnState) m_OnState(std::string("Rejected ") + kindName + " connection (handshake failed)");
         return; // session destructor closes the socket
     }
     if (!m_Running.load()) return; // server began shutting down mid-handshake
 
-    std::shared_ptr<ProtocolSession> replaced;
+    Admission admission;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
         if (!m_Running.load()) return;
-        if (m_Active && m_Active->IsAlive()) {
-            const bool newIsUsb = (kind == TransportKind::Usb);
-            const bool activeIsUsb = (m_Active->Kind() == TransportKind::Usb);
-            if (!newIsUsb && activeIsUsb) {
-                // WiFi must not preempt an active USB session.
-                session->SendReject(REJECT_BUSY);
-                return;
-            }
-            // USB preempts WiFi; a same-transport connect is a reconnect.
-            replaced = m_Active;
-        }
-        m_Active = session;
-        m_NeedKeyframe = true;
+        admission = AdmitLocked(session);
     }
-
-    if (replaced) replaced->Close("replaced by new session");
+    if (!admission.accepted) {
+        session->SendReject(admission.rejectReason);
+        if (m_OnState) m_OnState(std::string("Rejected ") + kindName + " connection (second DeviceId)");
+        return;
+    }
+    if (!session->SendServerHelloAck(hsWidth, hsHeight, hsFps, pairingToken)) {
+        std::lock_guard<std::mutex> lock(m_SessionMutex);
+        RollbackAdmissionLocked(session, admission.replaced);
+        return;
+    }
+    if (admission.replaced) {
+        admission.replaced->Close(session->Role() == SessionRole::Forward
+            ? "replaced by forward reconnect" : "replaced by reverse reconnect");
+    }
+    if (session->Role() == SessionRole::Forward) m_NeedKeyframe = true;
 
     if (!m_Running.load()) {
         session->Close("server stopping");
@@ -158,28 +169,50 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
     session->Start(
         [this](const InputEvent& ev) { if (m_OnInput) m_OnInput(ev); },
         [this](uint8_t target) { if (m_OnDisplay) m_OnDisplay(target); },
+        [this](uint8_t flags, uint32_t seq, const uint8_t* data, size_t len) {
+            if (m_OnReverseVideo) m_OnReverseVideo(flags, seq, data, len);
+        },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
 
-    Status().SetText(&Status().transport, kindName);
-    Status().SetText(&Status().note, "");
-    if (m_OnState) m_OnState(std::string("Session started over ") + kindName);
+    const char* roleName = session->Role() == SessionRole::Forward ? "forward" : "reverse";
+    if (session->Role() == SessionRole::Forward) {
+        Status().SetText(&Status().transport, kindName);
+        Status().SetText(&Status().note, "");
+    }
+    if (m_OnState) m_OnState(std::string(roleName) + " session started over " + kindName);
 }
 
 void ConnectionManager::OnSessionClosed(std::shared_ptr<ProtocolSession> session, const std::string& reason) {
-    bool wasActive = false;
+    bool removed = false;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
-        if (m_Active == session) {
-            m_Active.reset();
-            wasActive = true;
+        auto it = m_Sessions.find(session->Id());
+        if (it != m_Sessions.end()) {
+            std::shared_ptr<ProtocolSession>& slot = session->Role() == SessionRole::Forward
+                ? it->second.forward : it->second.reverse;
+            if (slot == session) {
+                slot.reset();
+                removed = true;
+            }
+            if (!it->second.forward && !it->second.reverse) m_Sessions.erase(it);
         }
     }
-    if (wasActive && m_OnState) m_OnState("Session closed: " + reason);
+    if (removed && m_OnState) {
+        m_OnState(std::string(session->Role() == SessionRole::Forward ? "Forward" : "Reverse") +
+                  " session closed: " + reason);
+    }
 }
 
 bool ConnectionManager::HasActiveSession() {
     std::lock_guard<std::mutex> lock(m_SessionMutex);
-    return m_Active && m_Active->IsAlive();
+    const auto active = FindRoleLocked(SessionRole::Forward);
+    return active && active->IsAlive();
+}
+
+bool ConnectionManager::HasReverseSession() {
+    std::lock_guard<std::mutex> lock(m_SessionMutex);
+    const auto active = FindRoleLocked(SessionRole::Reverse);
+    return active && active->IsAlive();
 }
 
 bool ConnectionManager::ConsumeKeyframeRequest() {
@@ -203,10 +236,56 @@ bool ConnectionManager::SendVideoFrame(const uint8_t* data, size_t len, uint8_t 
     std::shared_ptr<ProtocolSession> active;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
-        active = m_Active;
+        active = FindRoleLocked(SessionRole::Forward);
     }
     if (!active || !active->IsAlive()) return false;
     return active->SendVideo(data, len, flags);
+}
+
+ConnectionManager::Admission ConnectionManager::AdmitLocked(
+        const std::shared_ptr<ProtocolSession>& session) {
+    Admission result;
+    auto it = m_Sessions.find(session->Id());
+    if (!m_Sessions.empty() && it == m_Sessions.end()) {
+        result.rejectReason = REJECT_SECOND_DEVICE;
+        return result;
+    }
+    if (it == m_Sessions.end()) {
+        it = m_Sessions.emplace(session->Id(), RoleSlots{}).first;
+    }
+    std::shared_ptr<ProtocolSession>& slot = session->Role() == SessionRole::Forward
+        ? it->second.forward : it->second.reverse;
+    if (slot && slot->IsAlive()) result.replaced = slot;
+    slot = session;
+    result.accepted = true;
+    return result;
+}
+
+void ConnectionManager::RollbackAdmissionLocked(
+        const std::shared_ptr<ProtocolSession>& session,
+        const std::shared_ptr<ProtocolSession>& replaced) {
+    auto it = m_Sessions.find(session->Id());
+    if (it == m_Sessions.end()) return;
+    std::shared_ptr<ProtocolSession>& slot = session->Role() == SessionRole::Forward
+        ? it->second.forward : it->second.reverse;
+    if (slot == session) slot = replaced && replaced->IsAlive() ? replaced : nullptr;
+    if (!it->second.forward && !it->second.reverse) m_Sessions.erase(it);
+}
+
+std::shared_ptr<ProtocolSession> ConnectionManager::FindRoleLocked(SessionRole role) {
+    if (m_Sessions.empty()) return nullptr;
+    const RoleSlots& slots = m_Sessions.begin()->second;
+    return role == SessionRole::Forward ? slots.forward : slots.reverse;
+}
+
+std::vector<std::shared_ptr<ProtocolSession>> ConnectionManager::TakeAllLocked() {
+    std::vector<std::shared_ptr<ProtocolSession>> result;
+    for (auto& entry : m_Sessions) {
+        if (entry.second.forward) result.push_back(std::move(entry.second.forward));
+        if (entry.second.reverse) result.push_back(std::move(entry.second.reverse));
+    }
+    m_Sessions.clear();
+    return result;
 }
 
 } // namespace superclone

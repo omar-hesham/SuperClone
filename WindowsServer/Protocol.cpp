@@ -1,4 +1,5 @@
 #include "Protocol.h"
+#include <algorithm>
 #include <iostream>
 #include <cstring>
 
@@ -13,6 +14,9 @@ static inline void Store32(uint8_t* p, uint32_t v) {
 }
 static inline uint32_t Load32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+static inline uint64_t Load64(const uint8_t* p) {
+    return (uint64_t(Load32(p)) << 32) | Load32(p + 4);
 }
 static inline uint16_t Load16(const uint8_t* p) {
     return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
@@ -69,7 +73,8 @@ bool RecvFrame(SOCKET s, FrameHeader& header, std::vector<uint8_t>& payload) {
     if (frameLen < FRAME_HEADER_TAIL) return false;
     header.payloadLen = frameLen - FRAME_HEADER_TAIL;
 
-    const uint32_t maxLen = (header.type == MSG_VIDEO_FRAME) ? MAX_VIDEO_PAYLOAD : MAX_CTRL_PAYLOAD;
+    const uint32_t maxLen = (header.type == MSG_VIDEO_FRAME || header.type == MSG_REV_VIDEO_FRAME)
+        ? MAX_VIDEO_PAYLOAD : MAX_CTRL_PAYLOAD;
     if (header.payloadLen > maxLen) return false;
 
     payload.resize(header.payloadLen);
@@ -90,25 +95,56 @@ ProtocolSession::~ProtocolSession() {
     }
 }
 
-bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_t fps) {
+bool ProtocolSession::ReadServerHello(const PairingToken& pairingToken) {
     DWORD timeoutMs = 5000;
     setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
     FrameHeader header;
     std::vector<uint8_t> payload;
     if (!RecvFrame(m_Socket, header, payload)) return false;
-    if (header.type != MSG_HELLO || payload.size() != HELLO_PAYLOAD_SIZE) return false;
-    if (Load32(payload.data()) != PROTO_MAGIC) return false;
+    if (header.type != MSG_HELLO || payload.size() < 5 || Load32(payload.data()) != PROTO_MAGIC) {
+        SendReject(REJECT_PROTOCOL_ERROR);
+        return false;
+    }
 
     const uint8_t clientMajor = payload[4];
     if (clientMajor != PROTO_VER_MAJOR) {
         SendReject(REJECT_VERSION_MISMATCH);
         return false;
     }
-    if (payload[6] != 1 /*role: client*/ || payload[7] != 1 /*codec: AVC*/) {
-        SendReject(REJECT_VERSION_MISMATCH);
+    if (payload.size() != HELLO_PAYLOAD_SIZE) {
+        SendReject(REJECT_PROTOCOL_ERROR);
         return false;
     }
+    if (payload[6] != uint8_t(SessionRole::Forward) &&
+        payload[6] != uint8_t(SessionRole::Reverse)) {
+        SendReject(REJECT_BAD_ROLE);
+        return false;
+    }
+    if (payload[7] != CODEC_AVC) {
+        SendReject(REJECT_PROTOCOL_ERROR);
+        return false;
+    }
+
+    std::copy_n(payload.data() + 16, m_DeviceId.size(), m_DeviceId.begin());
+    const bool zeroId = std::all_of(m_DeviceId.begin(), m_DeviceId.end(), [](uint8_t b) { return b == 0; });
+    m_SessionEpoch = Load64(payload.data() + 32);
+    if (zeroId || m_SessionEpoch == 0) {
+        SendReject(REJECT_PROTOCOL_ERROR);
+        return false;
+    }
+    if (m_Kind == TransportKind::Wifi &&
+        !std::equal(pairingToken.begin(), pairingToken.end(), payload.data() + 40)) {
+        SendReject(REJECT_BAD_TOKEN);
+        return false;
+    }
+
+    m_Role = static_cast<SessionRole>(payload[6]);
+    return true;
+}
+
+bool ProtocolSession::SendServerHelloAck(uint16_t width, uint16_t height, uint8_t fps,
+                                         const PairingToken& pairingToken) {
 
     uint8_t ack[HELLO_ACK_PAYLOAD_SIZE];
     ack[0] = PROTO_VER_MAJOR;
@@ -119,17 +155,22 @@ bool ProtocolSession::RunServerHandshake(uint16_t width, uint16_t height, uint8_
     Store16(ack + 6, height);
     Store16(ack + 8, HEARTBEAT_INTERVAL_MS);
     Store16(ack + 10, HEARTBEAT_DEAD_MS);
+    std::fill(ack + 12, ack + HELLO_ACK_PAYLOAD_SIZE, 0);
+    if (m_Kind == TransportKind::Usb) {
+        std::copy(pairingToken.begin(), pairingToken.end(), ack + 12);
+    }
 
     std::lock_guard<std::mutex> lock(m_SendMutex);
     if (!SendFrameLocked(MSG_HELLO_ACK, 0, ack, sizeof(ack))) return false;
 
-    timeoutMs = 0; // reader relies on the heartbeat monitor, not socket timeouts
+    DWORD timeoutMs = 0; // reader relies on heartbeat monitor, not socket timeouts
     setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
     m_LastRxTick = GetTickCount64();
     return true;
 }
 
-void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay, ClosedCallback onClosed) {
+void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay,
+                            ReverseVideoCallback onReverseVideo, ClosedCallback onClosed) {
     bool alreadyClosed = false;
     {
         std::lock_guard<std::mutex> lock(m_CloseMutex);
@@ -138,6 +179,7 @@ void ProtocolSession::Start(InputCallback onInput, DisplayCallback onDisplay, Cl
         } else {
             m_OnInput = std::move(onInput);
             m_OnDisplay = std::move(onDisplay);
+            m_OnReverseVideo = std::move(onReverseVideo);
             m_OnClosed = std::move(onClosed);
             m_Started = true;
         }
@@ -169,7 +211,7 @@ bool ProtocolSession::SendFrameLocked(uint8_t type, uint8_t flags, const uint8_t
 }
 
 bool ProtocolSession::SendVideo(const uint8_t* data, size_t len, uint8_t flags) {
-    if (m_Closed.load() || len > MAX_VIDEO_PAYLOAD) return false;
+    if (m_Closed.load() || m_Role != SessionRole::Forward || len > MAX_VIDEO_PAYLOAD) return false;
     std::lock_guard<std::mutex> lock(m_SendMutex);
     if (!SendFrameLocked(MSG_VIDEO_FRAME, flags, data, len)) {
         Close("video send failed");
@@ -243,6 +285,10 @@ void ProtocolSession::ReaderLoop() {
 
         switch (header.type) {
         case MSG_SELECT_DISPLAY:
+            if (m_Role != SessionRole::Forward) {
+                closeReason = "display selection on reverse session";
+                goto done;
+            }
             if (payload.size() != 1 || payload[0] > 2) {
                 closeReason = "malformed display selection";
                 goto done;
@@ -250,6 +296,10 @@ void ProtocolSession::ReaderLoop() {
             if (m_OnDisplay) m_OnDisplay(payload[0]);
             break;
         case MSG_INPUT_EVENT: {
+            if (m_Role != SessionRole::Forward) {
+                closeReason = "input on reverse session";
+                goto done;
+            }
             if (payload.size() != INPUT_PAYLOAD_SIZE) {
                 closeReason = "malformed input event";
                 goto done;
@@ -260,6 +310,10 @@ void ProtocolSession::ReaderLoop() {
             break;
         }
         case MSG_INPUT_BATCH: {
+            if (m_Role != SessionRole::Forward) {
+                closeReason = "input batch on reverse session";
+                goto done;
+            }
             if (payload.size() < INPUT_BATCH_HEADER_SIZE) {
                 closeReason = "malformed input batch";
                 goto done;
@@ -286,6 +340,15 @@ void ProtocolSession::ReaderLoop() {
             break;
         }
         case MSG_PONG:
+            break;
+        case MSG_REV_VIDEO_FRAME:
+            if (m_Role != SessionRole::Reverse) {
+                closeReason = "reverse video on forward session";
+                goto done;
+            }
+            if (m_OnReverseVideo) {
+                m_OnReverseVideo(header.flags, header.seq, payload.data(), payload.size());
+            }
             break;
         case MSG_DISCONNECT:
             closeReason = "client requested disconnect";

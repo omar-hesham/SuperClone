@@ -28,6 +28,7 @@ import com.superclone.client.connection.ConnectionManager
 import com.superclone.client.connection.ConnectionState
 import com.superclone.client.protocol.Protocol
 import com.superclone.client.protocol.InputSample
+import com.superclone.client.protocol.PairingIdentity
 import com.superclone.client.transport.Transport
 import com.superclone.client.transport.UsbAdbTransport
 import com.superclone.client.transport.WifiTransport
@@ -48,6 +49,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var inkOverlay: LocalInk
     private var inkFrontBuffer: InkFrontBuffer? = null
     private lateinit var prefs: SharedPreferences
+    private lateinit var pairingIdentity: PairingIdentity
     private var connectionManager: ConnectionManager? = null
     @Volatile private var videoDecoder: VideoDecoder? = null
     @Volatile private var surfaceActive = false
@@ -64,6 +66,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("superclone", MODE_PRIVATE)
+        pairingIdentity = PairingIdentity(prefs)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -211,6 +214,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 transports
             },
             requestWidth = 2456, requestHeight = 1600, requestFps = 60,
+            pairingIdentity = pairingIdentity,
             listener = object : ConnectionManager.Listener {
                 override fun onState(state: ConnectionState, detail: String) {
                     when (state) {

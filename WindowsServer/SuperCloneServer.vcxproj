@@ -68,6 +68,7 @@
     <ClCompile Include="InputInjector.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="Protocol.cpp" />
+    <ClCompile Include="ProtocolGate.cpp" />
     <ClCompile Include="Transport\AdbProcess.cpp" />
     <ClCompile Include="Transport\AdbTransportManager.cpp" />
   </ItemGroup>
@@ -83,6 +84,7 @@
     <ClInclude Include="Encoder.h" />
     <ClInclude Include="InputInjector.h" />
     <ClInclude Include="Protocol.h" />
+    <ClInclude Include="ProtocolGate.h" />
     <ClInclude Include="Transport\AdbProcess.h" />
     <ClInclude Include="Transport\AdbTransportManager.h" />
   </ItemGroup>

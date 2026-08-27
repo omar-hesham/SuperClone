@@ -3,6 +3,7 @@ package com.superclone.client.connection
 import android.util.Log
 import com.superclone.client.protocol.ProtocolSession
 import com.superclone.client.protocol.InputSample
+import com.superclone.client.protocol.PairingIdentity
 import com.superclone.client.transport.Transport
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -18,6 +19,7 @@ class ConnectionManager(
     private val requestWidth: Int,
     private val requestHeight: Int,
     private val requestFps: Int,
+    private val pairingIdentity: PairingIdentity,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -81,7 +83,7 @@ class ConnectionManager(
                     return
                 }
 
-                val s = ProtocolSession(socket) { flags, seq, payload ->
+                val s = ProtocolSession(socket, pairingIdentity, transport.isUsb) { flags, seq, payload ->
                     listener.onVideoFrame(flags, seq, payload)
                 }
                 if (!s.handshake(requestWidth, requestHeight, requestFps)) {

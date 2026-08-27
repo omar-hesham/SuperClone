@@ -9,6 +9,7 @@
 #include "CompositionPin.h"
 #include "Encoder.h"
 #include "Protocol.h"
+#include "ProtocolGate.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
 #include "AppUi.h"
@@ -21,6 +22,13 @@
 using namespace superclone;
 
 static std::atomic<bool> g_Running = true;
+
+static double PercentileMs(std::vector<uint64_t> samplesUs, double percentile) {
+    if (samplesUs.empty()) return 0.0;
+    std::sort(samplesUs.begin(), samplesUs.end());
+    const size_t index = size_t((samplesUs.size() - 1) * percentile + 0.5);
+    return samplesUs[std::min(index, samplesUs.size() - 1)] / 1000.0;
+}
 
 static const char* DisplayTargetLabel(int target) {
     switch (target) {
@@ -71,6 +79,8 @@ static BOOL WINAPI ConsoleHandler(DWORD signal) {
 
 int main(int argc, char* argv[]) {
     bool testPattern = false;
+    bool testReverseSink = false;
+    unsigned reverseTestSeconds = 600;
     bool listDisplays = false;
     // Default ON. Running the exe with no arguments used to capture the primary
     // 1920x1080 monitor, which is 16:9 against the tablet's 15.35:10 panel, so
@@ -97,6 +107,10 @@ int main(int argc, char* argv[]) {
     double encodeScale = 1.0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test-pattern") == 0) testPattern = true;
+        else if (std::strcmp(argv[i], "--test-reverse-sink") == 0) testReverseSink = true;
+        else if (std::strcmp(argv[i], "--test-seconds") == 0 && i + 1 < argc) {
+            reverseTestSeconds = std::max(1, std::atoi(argv[++i]));
+        }
         else if (std::strcmp(argv[i], "--list-displays") == 0) listDisplays = true;
         else if (std::strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
             const char* v = argv[++i];
@@ -315,12 +329,69 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // The sandbox identity cannot use Desktop Duplication (E_ACCESSDENIED).
+    // The hidden gate still exercises the production encoder with a real D3D
+    // texture instead of silently degrading its percentile evidence to a raw
+    // transport-only pattern.
+    ID3D11Device* testEncodeDevice = nullptr;
+    ID3D11Texture2D* testEncodeTexture = nullptr;
+    bool testEncoderPipeline = false;
+    constexpr UINT testEncodeWidth = 1280;
+    constexpr UINT testEncodeHeight = 720;
+    if (testPattern && testReverseSink) {
+        ID3D11DeviceContext* testContext = nullptr;
+        D3D_FEATURE_LEVEL actualLevel{};
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+        };
+        HRESULT testHr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &testEncodeDevice, &actualLevel, &testContext);
+        if (SUCCEEDED(testHr)) {
+            std::vector<uint32_t> pixels(size_t(testEncodeWidth) * testEncodeHeight, 0xFF202830u);
+            for (UINT y = 0; y < testEncodeHeight; ++y) {
+                for (UINT x = 0; x < testEncodeWidth; ++x) {
+                    if (((x / 64) + (y / 64)) & 1) pixels[size_t(y) * testEncodeWidth + x] = 0xFF405080u;
+                }
+            }
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = testEncodeWidth;
+            desc.Height = testEncodeHeight;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            D3D11_SUBRESOURCE_DATA initial{};
+            initial.pSysMem = pixels.data();
+            initial.SysMemPitch = testEncodeWidth * sizeof(uint32_t);
+            testHr = testEncodeDevice->CreateTexture2D(&desc, &initial, &testEncodeTexture);
+            if (SUCCEEDED(testHr)) {
+                testEncoderPipeline = encoder.Initialize(
+                    testEncodeDevice, testEncodeWidth, testEncodeHeight,
+                    testEncodeWidth, testEncodeHeight, 60,
+                    VideoBitrateFor(testEncodeWidth, testEncodeHeight), encoderPref);
+            }
+        }
+        if (testContext) testContext->Release();
+        std::cout << "[reverse-gate] synthetic production encoder="
+                  << (testEncoderPipeline ? "ready" : "unavailable") << std::endl;
+    }
+
     ConnectionManager connectionMgr;
+    ProtocolGate reverseGate;
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
     if (capturePipeline) {
         config.width = uint16_t(captureMgr.Width());
         config.height = uint16_t(captureMgr.Height());
+    } else if (testEncoderPipeline) {
+        config.width = uint16_t(testEncodeWidth);
+        config.height = uint16_t(testEncodeHeight);
     }
 
     // Injection geometry of the CAPTURED monitor. Atomics because Extend mode
@@ -341,8 +412,10 @@ int main(int argc, char* argv[]) {
     std::atomic<uint64_t> inputCount{ 0 };
     if (!connectionMgr.Start(
             config,
-            [&injector, &inputCount, &injectWidth, &injectHeight, &injectOriginX, &injectOriginY, penReady](const InputEvent& ev) {
-                if (penReady) injector.Inject(ev, injectWidth.load(std::memory_order_relaxed),
+            [&injector, &inputCount, &injectWidth, &injectHeight, &injectOriginX, &injectOriginY,
+             &reverseGate, penReady, testReverseSink](const InputEvent& ev) {
+                if (testReverseSink) reverseGate.RecordForwardInput();
+                if (penReady && !testReverseSink) injector.Inject(ev, injectWidth.load(std::memory_order_relaxed),
                                               injectHeight.load(std::memory_order_relaxed),
                                               injectOriginX.load(std::memory_order_relaxed),
                                               injectOriginY.load(std::memory_order_relaxed));
@@ -357,6 +430,11 @@ int main(int argc, char* argv[]) {
                 Status().displayTarget.store(int(target));
                 Status().applyRequested.store(true);
                 std::cout << "[display] tablet requested " << DisplayTargetLabel(target) << std::endl;
+            },
+            [&reverseGate](uint8_t, uint32_t, const uint8_t*, size_t len) {
+                // Reverse decode belongs to the later receiver step. The
+                // foundation callback only updates lock-free gate counters.
+                reverseGate.RecordReverseFrame(len);
             },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
@@ -391,6 +469,15 @@ int main(int argc, char* argv[]) {
                      "Set SUPERCLONE_ADB or install platform-tools." << std::endl;
     }
 
+    if (testReverseSink) {
+        std::cout << "[reverse-gate] starting loopback gate for " << reverseTestSeconds
+                  << "s on USB listener " << connectionMgr.UsbPort() << std::endl;
+        if (!reverseGate.Start(connectionMgr.UsbPort(), reverseTestSeconds)) {
+            std::cerr << "[reverse-gate-final] FAIL could not start" << std::endl;
+            g_Running = false;
+        }
+    }
+
     uint32_t syntheticSeq = 0;
     const auto frameInterval = std::chrono::microseconds(1000000 / config.fps);
     auto nextFrame = std::chrono::steady_clock::now();
@@ -400,12 +487,24 @@ int main(int argc, char* argv[]) {
     bool sessionWasActive = false;
     uint64_t statFrames = 0, statBytes = 0;
     uint64_t statEncodeCalls = 0, statEncodeUs = 0, statSendUs = 0;
+    std::vector<uint64_t> statEncodeSamplesUs;
     uint64_t statCaptureAcquires = 0, statCaptureTimeouts = 0, statSourcePresents = 0;
     uint64_t statPacingWaits = 0, statPacingWaitUs = 0, statKeepalives = 0;
+    uint64_t statAuAgeSumMs = 0, statAuAgeN = 0, statAuAgeMaxMs = 0;
+    uint64_t statEncLagSumMs = 0, statEncLagN = 0, statEncLagMaxMs = 0;
+    ULONGLONG frameAcquireTick = 0;
     auto statWindowStart = std::chrono::steady_clock::now();
+    uint64_t testStatFrames = 0, testStatBytes = 0, testStatEncodeUs = 0, testStatSendUs = 0;
+    uint64_t testStatAgeSumMs = 0, testStatAgeN = 0, testStatAgeMaxMs = 0;
+    std::vector<uint64_t> testStatEncodeSamplesUs;
+    auto testStatWindowStart = std::chrono::steady_clock::now();
     auto captureRetryAt = std::chrono::steady_clock::now();  // hot-plug re-acquire pacing
 
     while (g_Running) {
+        if (testReverseSink && reverseGate.Finished()) {
+            g_Running = false;
+            continue;
+        }
         // ---- Extend-mode hot-plug watchdog (runs even with no client) ----
         // If the captured monitor vanishes (virtual adapter torn down, tablet
         // unplug, topology change) we tear the pipeline down gracefully and
@@ -557,22 +656,79 @@ int main(int argc, char* argv[]) {
             nextEncodeDue = now;
             statWindowStart = now;
             statFrames = statBytes = statEncodeCalls = statEncodeUs = statSendUs = 0;
+            statEncodeSamplesUs.clear();
             statCaptureAcquires = statCaptureTimeouts = statSourcePresents = 0;
             statPacingWaits = statPacingWaitUs = statKeepalives = 0;
+            statAuAgeSumMs = 0; statAuAgeN = 0; statAuAgeMaxMs = 0;
+            statEncLagSumMs = 0; statEncLagN = 0; statEncLagMaxMs = 0;
         }
 
         if (testPattern) {
-            // Synthetic transport-validation frames: the client counts them
-            // (FLAG_VIDEO_SYNTHETIC) instead of decoding.
-            std::vector<uint8_t> payload(2048, 0);
-            std::memcpy(payload.data(), "SCLNTEST", 8);
-            uint32_t seq = syntheticSeq++;
-            payload[8] = uint8_t(seq >> 24); payload[9] = uint8_t(seq >> 16);
-            payload[10] = uint8_t(seq >> 8); payload[11] = uint8_t(seq);
-
-            uint8_t flags = FLAG_VIDEO_SYNTHETIC;
-            if (connectionMgr.ConsumeKeyframeRequest()) flags |= FLAG_VIDEO_CONFIG;
-            connectionMgr.SendVideoFrame(payload.data(), payload.size(), flags);
+            if (testEncoderPipeline) {
+                std::vector<uint8_t> encoded;
+                bool isKeyframe = false;
+                ULONGLONG auAgeAtReturnMs = 0;
+                const auto encodeStarted = std::chrono::steady_clock::now();
+                const bool accepted = encoder.EncodeFrame(
+                    testEncodeTexture, connectionMgr.ConsumeKeyframeRequest(),
+                    encoded, isKeyframe, &auAgeAtReturnMs);
+                const auto encodeFinished = std::chrono::steady_clock::now();
+                const ULONGLONG encodeReturnTick = GetTickCount64();
+                const uint64_t encodeUs = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                    encodeFinished - encodeStarted).count());
+                testStatEncodeUs += encodeUs;
+                testStatEncodeSamplesUs.push_back(encodeUs);
+                if (accepted && !encoded.empty()) {
+                    const auto sendStarted = std::chrono::steady_clock::now();
+                    const bool sent = connectionMgr.SendVideoFrame(
+                        encoded.data(), encoded.size(), isKeyframe ? FLAG_VIDEO_CONFIG : 0);
+                    const auto sendFinished = std::chrono::steady_clock::now();
+                    const ULONGLONG sendCompletionTick = GetTickCount64();
+                    testStatSendUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        sendFinished - sendStarted).count());
+                    if (sent) {
+                        const ULONGLONG readyTick = encodeReturnTick >= auAgeAtReturnMs
+                            ? encodeReturnTick - auAgeAtReturnMs : encodeReturnTick;
+                        const ULONGLONG age = sendCompletionTick - readyTick;
+                        testStatAgeSumMs += age;
+                        ++testStatAgeN;
+                        testStatAgeMaxMs = std::max<uint64_t>(testStatAgeMaxMs, age);
+                        ++testStatFrames;
+                        testStatBytes += encoded.size();
+                    }
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now - testStatWindowStart >= std::chrono::seconds(5)) {
+                    const double secs = std::chrono::duration<double>(now - testStatWindowStart).count();
+                    const double encN = testStatEncodeSamplesUs.empty() ? 1.0 : double(testStatEncodeSamplesUs.size());
+                    const double sentN = testStatFrames ? double(testStatFrames) : 1.0;
+                    std::cout << "[video] " << testStatFrames / secs << " fps, "
+                              << testStatBytes * 8.0 / secs / 1e6 << " Mbit/s"
+                              << " | capture synthetic=" << testStatEncodeSamplesUs.size() / secs << "/s"
+                              << " | encode " << (testStatEncodeUs / encN) / 1000.0 << "ms"
+                              << " p50=" << PercentileMs(testStatEncodeSamplesUs, 0.50) << "ms"
+                              << " p90=" << PercentileMs(testStatEncodeSamplesUs, 0.90) << "ms"
+                              << ", send " << (testStatSendUs / sentN) / 1000.0 << "ms"
+                              << " | au-age "
+                              << (testStatAgeN ? testStatAgeSumMs / double(testStatAgeN) : 0.0)
+                              << "ms avg/" << testStatAgeMaxMs << "ms max (n=" << testStatAgeN << ")"
+                              << std::endl;
+                    testStatFrames = testStatBytes = testStatEncodeUs = testStatSendUs = 0;
+                    testStatAgeSumMs = testStatAgeN = testStatAgeMaxMs = 0;
+                    testStatEncodeSamplesUs.clear();
+                    testStatWindowStart = now;
+                }
+            } else {
+                // Last-resort transport-validation frames when no encoder can start.
+                std::vector<uint8_t> payload(2048, 0);
+                std::memcpy(payload.data(), "SCLNTEST", 8);
+                uint32_t seq = syntheticSeq++;
+                payload[8] = uint8_t(seq >> 24); payload[9] = uint8_t(seq >> 16);
+                payload[10] = uint8_t(seq >> 8); payload[11] = uint8_t(seq);
+                uint8_t flags = FLAG_VIDEO_SYNTHETIC;
+                if (connectionMgr.ConsumeKeyframeRequest()) flags |= FLAG_VIDEO_CONFIG;
+                connectionMgr.SendVideoFrame(payload.data(), payload.size(), flags);
+            }
 
             nextFrame += frameInterval;
             std::this_thread::sleep_until(nextFrame);
@@ -588,12 +744,16 @@ int main(int argc, char* argv[]) {
                 // frame would otherwise wait for the 500ms keepalive - the
                 // single worst source of perceived lag.
                 pendingDirty = true;
+                frameAcquireTick = GetTickCount64();
             } else {
                 ++statCaptureTimeouts;
                 // A cursor moving over an otherwise static desktop produces no
                 // duplication frame at all - repaint it ourselves so the mirror
                 // does not look frozen.
-                if (captureMgr.RefreshCursorOnly()) pendingDirty = true;
+                if (captureMgr.RefreshCursorOnly()) {
+                    pendingDirty = true;
+                    frameAcquireTick = GetTickCount64();
+                }
                 frame = captureMgr.LatestFrame();
             }
 
@@ -618,12 +778,18 @@ int main(int argc, char* argv[]) {
                     bool force = connectionMgr.ConsumeKeyframeRequest();
                     std::vector<uint8_t> encoded;
                     bool isKeyframe = false;
+                    ULONGLONG auAgeAtReturnMs = 0;
+                    const ULONGLONG encodeStartTick = GetTickCount64();
                     const auto encodeStarted = std::chrono::steady_clock::now();
-                    const bool accepted = encoder.EncodeFrame(frame, force, encoded, isKeyframe);
+                    const bool accepted = encoder.EncodeFrame(
+                        frame, force, encoded, isKeyframe, &auAgeAtReturnMs);
                     const auto encodeFinished = std::chrono::steady_clock::now();
+                    const ULONGLONG encodeReturnTick = GetTickCount64();
                     ++statEncodeCalls;
-                    statEncodeUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                    const uint64_t encodeUs = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                         encodeFinished - encodeStarted).count());
+                    statEncodeUs += encodeUs;
+                    statEncodeSamplesUs.push_back(encodeUs);
                     if (accepted) {
                         pendingDirty = false;
                         lastEncode = encodeFinished; // only once the frame really entered the encoder
@@ -635,14 +801,30 @@ int main(int argc, char* argv[]) {
                         nextEncodeDue += frameInterval;
                         if (nextEncodeDue < encodeFinished) nextEncodeDue = encodeFinished + frameInterval;
                         if (keepalive) ++statKeepalives;
+                        if (frameAcquireTick && encodeStartTick >= frameAcquireTick) {
+                            const ULONGLONG encLagMs = encodeStartTick - frameAcquireTick;
+                            statEncLagSumMs += encLagMs;
+                            ++statEncLagN;
+                            statEncLagMaxMs = std::max<uint64_t>(statEncLagMaxMs, encLagMs);
+                        }
                         if (!encoded.empty()) {
                             const auto sendStarted = std::chrono::steady_clock::now();
                             const bool sent = connectionMgr.SendVideoFrame(
                                 encoded.data(), encoded.size(), isKeyframe ? FLAG_VIDEO_CONFIG : 0);
                             const auto sendFinished = std::chrono::steady_clock::now();
+                            const ULONGLONG sendCompletionTick = GetTickCount64();
                             statSendUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                 sendFinished - sendStarted).count());
                             if (sent) {
+                                // EncodeFrame reports age at return. Reconstruct
+                                // the MFT-ready tick and measure again only after
+                                // the potentially blocking send has completed.
+                                const ULONGLONG readyTick = encodeReturnTick >= auAgeAtReturnMs
+                                    ? encodeReturnTick - auAgeAtReturnMs : encodeReturnTick;
+                                const ULONGLONG auAgeAtSendMs = sendCompletionTick - readyTick;
+                                statAuAgeSumMs += auAgeAtSendMs;
+                                ++statAuAgeN; // zero-ms samples are legitimate and count
+                                statAuAgeMaxMs = std::max<uint64_t>(statAuAgeMaxMs, auAgeAtSendMs);
                                 statFrames++;
                                 statBytes += encoded.size();
                             }
@@ -671,11 +853,20 @@ int main(int argc, char* argv[]) {
                           << " avg=" << (statPacingWaits ? statPacingWaitUs / statPacingWaits : 0) / 1000.0 << "ms"
                           << " keepalive=" << statKeepalives
                           << " | encode " << (statEncodeUs / encodedN) / 1000.0 << "ms"
-                          << ", send " << (statSendUs / sentN) / 1000.0 << "ms" << std::endl;
+                          << " p50=" << PercentileMs(statEncodeSamplesUs, 0.50) << "ms"
+                          << " p90=" << PercentileMs(statEncodeSamplesUs, 0.90) << "ms"
+                          << ", send " << (statSendUs / sentN) / 1000.0 << "ms"
+                          << " | au-age "
+                          << (statAuAgeN ? statAuAgeSumMs / double(statAuAgeN) : 0.0) << "ms avg/"
+                          << statAuAgeMaxMs << "ms max (n=" << statAuAgeN << ")"
+                          << " | enc-lag "
+                          << (statEncLagN ? statEncLagSumMs / double(statEncLagN) : 0.0) << "ms avg/"
+                          << statEncLagMaxMs << "ms max" << std::endl;
                 statFrames = 0;
                 statBytes = 0;
                 statEncodeCalls = 0;
                 statEncodeUs = 0;
+                statEncodeSamplesUs.clear();
                 statSendUs = 0;
                 statCaptureAcquires = 0;
                 statCaptureTimeouts = 0;
@@ -683,16 +874,22 @@ int main(int argc, char* argv[]) {
                 statPacingWaits = 0;
                 statPacingWaitUs = 0;
                 statKeepalives = 0;
+                statAuAgeSumMs = 0; statAuAgeN = 0; statAuAgeMaxMs = 0;
+                statEncLagSumMs = 0; statEncLagN = 0; statEncLagMaxMs = 0;
                 statWindowStart = now;
             }
         }
     }
 
     std::cout << "SuperClone Server stopping..." << std::endl;
+    reverseGate.Stop();
     adbMgr.Stop();          // removes only our own reverse mapping
     timeEndPeriod(1);
     connectionMgr.Stop();
     injector.Shutdown();
+    encoder.Cleanup();
+    if (testEncodeTexture) testEncodeTexture->Release();
+    if (testEncodeDevice) testEncodeDevice->Release();
     WSACleanup();
-    return 0;
+    return testReverseSink && !reverseGate.Passed() ? 2 : 0;
 }

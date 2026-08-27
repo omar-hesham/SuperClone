@@ -10,13 +10,14 @@ package com.superclone.client.protocol
  */
 object Protocol {
     const val MAGIC = 0x53434C4E // "SCLN"
-    const val VER_MAJOR = 1
+    const val VER_MAJOR = 2
     const val VER_MINOR = 0
 
     const val MSG_HELLO = 0x01
     const val MSG_HELLO_ACK = 0x02
     const val MSG_REJECT = 0x03
     const val MSG_VIDEO_FRAME = 0x10
+    const val MSG_REV_VIDEO_FRAME = 0x11
     const val MSG_SELECT_DISPLAY = 0x12
     const val MSG_INPUT_EVENT = 0x20
     const val MSG_INPUT_BATCH = 0x21
@@ -31,14 +32,24 @@ object Protocol {
     const val MAX_VIDEO_PAYLOAD = 8 * 1024 * 1024
     const val MAX_CTRL_PAYLOAD = 64 * 1024
 
-    const val HELLO_SIZE = 16
-    const val HELLO_ACK_SIZE = 12
+    const val DEVICE_ID_SIZE = 16
+    const val PAIRING_TOKEN_SIZE = 16
+    const val HELLO_SIZE = 56
+    const val HELLO_ACK_SIZE = 28
     const val INPUT_SIZE = 14
     const val INPUT_BATCH_HEADER_SIZE = 2
 
     const val CODEC_AVC = 1
     const val CODEC_HEVC = 2
-    const val ROLE_CLIENT = 1
+    const val ROLE_FORWARD = 1
+    const val ROLE_REVERSE = 2
+
+    const val REJECT_VERSION_MISMATCH = 1
+    const val REJECT_BUSY = 2
+    const val REJECT_BAD_TOKEN = 3
+    const val REJECT_SECOND_DEVICE = 4
+    const val REJECT_BAD_ROLE = 5
+    const val REJECT_PROTOCOL_ERROR = 6
 
     private const val MIN_VIDEO_DIMENSION = 16
     private const val MAX_VIDEO_DIMENSION = 8192

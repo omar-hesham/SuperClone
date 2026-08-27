@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <cstdint>
 
 // The choices Omar made last time.
 //
@@ -18,5 +20,9 @@ void Load();
 // user makes, because a setting that only survives a clean exit is a setting
 // that does not survive.
 void Save();
+
+// Stable secret provisioned by physical USB trust. Load() creates and persists
+// it once when settings.ini has no valid token.
+const std::array<uint8_t, 16>& PairingToken();
 
 } // namespace settings

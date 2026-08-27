@@ -1,0 +1,57 @@
+package com.superclone.client.connection
+
+import android.util.Log
+import com.superclone.client.protocol.PairingIdentity
+import com.superclone.client.protocol.ReverseProtocolSession
+import com.superclone.client.transport.Transport
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
+
+/** Reconnect owner for the entirely separate reverse-role socket/session. */
+class ReverseConnectionManager(
+    private val transportsProvider: () -> List<Transport>,
+    private val identity: PairingIdentity,
+) {
+    private val running = AtomicBoolean(false)
+    @Volatile private var session: ReverseProtocolSession? = null
+    private var thread: Thread? = null
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        thread = Thread({ loop() }, "scln-reverse-connmgr").apply { isDaemon = true }.also { it.start() }
+    }
+
+    fun stop() {
+        running.set(false)
+        session?.close("stopped")
+        thread?.interrupt()
+        try { thread?.join(1500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        thread = null
+    }
+
+    fun sendVideo(accessUnit: ByteArray, flags: Int = 0): Boolean =
+        session?.takeIf { it.isAlive }?.sendVideo(accessUnit, flags) ?: false
+
+    private fun loop() {
+        var backoff = 500L
+        while (running.get()) {
+            for (transport in transportsProvider()) {
+                if (!running.get()) return
+                val socket = try { transport.connect() } catch (_: Exception) { continue }
+                if (!running.get()) { socket.close(); return }
+                val candidate = ReverseProtocolSession(socket, identity, transport.isUsb)
+                if (!candidate.handshake()) { candidate.close("handshake failed"); continue }
+                session = candidate
+                candidate.start()
+                candidate.awaitClosed()
+                session = null
+                Log.i("SuperClone_Reverse", "Session ended: ${candidate.closeReason}")
+                break
+            }
+            if (!running.get()) return
+            try { Thread.sleep(backoff + Random.nextLong(0, 250)) }
+            catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
+            backoff = (backoff * 2).coerceAtMost(8000L)
+        }
+    }
+}

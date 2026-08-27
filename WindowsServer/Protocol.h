@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <cstdint>
+#include <array>
 #include <vector>
 #include <functional>
 #include <thread>
@@ -23,6 +24,7 @@ enum MsgType : uint8_t {
     MSG_HELLO_ACK   = 0x02,
     MSG_REJECT      = 0x03,
     MSG_VIDEO_FRAME = 0x10,
+    MSG_REV_VIDEO_FRAME = 0x11,
     MSG_SELECT_DISPLAY = 0x12,
     MSG_INPUT_EVENT = 0x20,
     MSG_INPUT_BATCH = 0x21,
@@ -44,22 +46,31 @@ constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client
 // REJECT reasons
 constexpr uint8_t REJECT_VERSION_MISMATCH = 1;
 constexpr uint8_t REJECT_BUSY             = 2;
+constexpr uint8_t REJECT_BAD_TOKEN        = 3;
+constexpr uint8_t REJECT_SECOND_DEVICE    = 4;
+constexpr uint8_t REJECT_BAD_ROLE         = 5;
+constexpr uint8_t REJECT_PROTOCOL_ERROR   = 6;
 
 constexpr uint32_t FRAME_HEADER_TAIL = 6; // type + flags + seq, counted inside frameLen
 constexpr uint32_t MAX_VIDEO_PAYLOAD = 8 * 1024 * 1024;
 constexpr uint32_t MAX_CTRL_PAYLOAD  = 64 * 1024;
 constexpr uint32_t PROTO_MAGIC       = 0x53434C4E; // "SCLN"
-constexpr uint8_t  PROTO_VER_MAJOR   = 1;
+constexpr uint8_t  PROTO_VER_MAJOR   = 2;
 constexpr uint8_t  PROTO_VER_MINOR   = 0;
 constexpr uint16_t HEARTBEAT_INTERVAL_MS = 1000;
 constexpr uint16_t HEARTBEAT_DEAD_MS     = 3000;
 
-constexpr size_t HELLO_PAYLOAD_SIZE     = 16;
-constexpr size_t HELLO_ACK_PAYLOAD_SIZE = 12;
+constexpr size_t DEVICE_ID_SIZE          = 16;
+constexpr size_t PAIRING_TOKEN_SIZE      = 16;
+constexpr size_t HELLO_PAYLOAD_SIZE      = 56;
+constexpr size_t HELLO_ACK_PAYLOAD_SIZE  = 28;
 constexpr size_t INPUT_PAYLOAD_SIZE     = 14;
 constexpr size_t INPUT_BATCH_HEADER_SIZE = 2;
 
 enum class TransportKind { Usb, Wifi };
+enum class SessionRole : uint8_t { Forward = 1, Reverse = 2 };
+using DeviceId = std::array<uint8_t, DEVICE_ID_SIZE>;
+using PairingToken = std::array<uint8_t, PAIRING_TOKEN_SIZE>;
 
 struct FrameHeader {
     uint8_t  type = 0;
@@ -98,20 +109,29 @@ class ProtocolSession : public std::enable_shared_from_this<ProtocolSession> {
 public:
     using InputCallback  = std::function<void(const InputEvent&)>;
     using DisplayCallback = std::function<void(uint8_t target)>;
+    using ReverseVideoCallback = std::function<void(uint8_t flags, uint32_t seq,
+                                                     const uint8_t* data, size_t len)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 
     ProtocolSession(SOCKET socket, TransportKind kind);
     ~ProtocolSession();
 
-    // Server side: expects HELLO, answers HELLO_ACK (or REJECT). 5s deadline.
-    bool RunServerHandshake(uint16_t width, uint16_t height, uint8_t fps);
+    // Server side handshake is split so registry admission can reject a second
+    // DeviceId before any HELLO_ACK is sent.
+    bool ReadServerHello(const PairingToken& pairingToken);
+    bool SendServerHelloAck(uint16_t width, uint16_t height, uint8_t fps,
+                            const PairingToken& pairingToken);
 
-    void Start(InputCallback onInput, DisplayCallback onDisplay, ClosedCallback onClosed);
+    void Start(InputCallback onInput, DisplayCallback onDisplay,
+               ReverseVideoCallback onReverseVideo, ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
 
     TransportKind Kind() const { return m_Kind; }
+    SessionRole Role() const { return m_Role; }
+    const DeviceId& Id() const { return m_DeviceId; }
+    uint64_t SessionEpoch() const { return m_SessionEpoch; }
     bool IsAlive() const { return !m_Closed.load(); }
 
 private:
@@ -121,6 +141,9 @@ private:
 
     SOCKET m_Socket;
     TransportKind m_Kind;
+    SessionRole m_Role = SessionRole::Forward;
+    DeviceId m_DeviceId{};
+    uint64_t m_SessionEpoch = 0;
     std::mutex m_SendMutex;
     std::atomic<bool> m_Closed{ false };
     std::atomic<bool> m_Started{ false };
@@ -128,6 +151,7 @@ private:
     std::atomic<uint32_t> m_VideoSeq{ 0 };
     InputCallback m_OnInput;
     DisplayCallback m_OnDisplay;
+    ReverseVideoCallback m_OnReverseVideo;
     ClosedCallback m_OnClosed;
     std::mutex m_CloseMutex;
 };

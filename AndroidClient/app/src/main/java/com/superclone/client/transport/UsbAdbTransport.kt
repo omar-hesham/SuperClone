@@ -11,6 +11,7 @@ import java.net.Socket
  */
 class UsbAdbTransport(private val port: Int = 8080) : Transport {
     override val name = "USB"
+    override val isUsb = true
 
     override fun connect(): Socket {
         val socket = Socket()
