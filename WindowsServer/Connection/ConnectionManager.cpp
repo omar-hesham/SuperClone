@@ -6,12 +6,18 @@
 
 namespace superclone {
 
-SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, uint16_t& actualPort) {
+SOCKET ConnectionManager::CreateListener(const char* bindAddr, uint16_t port, uint16_t& actualPort,
+                                  bool exclusive) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
 
-    BOOL exclusive = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    if (exclusive) {
+        BOOL ex = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&ex), sizeof(ex));
+    } else {
+        BOOL reuse = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -60,9 +66,9 @@ bool ConnectionManager::Start(const Config& config, InputCallback onInput,
     }
 
     uint16_t wifiActual = 0;
-    m_WifiListen = CreateListener("0.0.0.0", m_Config.wifiPort, wifiActual);
+    m_WifiListen = CreateListener("0.0.0.0", m_Config.wifiPort, wifiActual, /*exclusive=*/false);
     if (m_WifiListen == INVALID_SOCKET) {
-        if (m_OnState) m_OnState("WARNING: cannot bind Wi-Fi listener on port " + std::to_string(m_Config.wifiPort) + " (USB only)");
+        if (m_OnState) m_OnState("WARNING: cannot bind Wi-Fi listener on port " + std::to_string(m_Config.wifiPort) + " (USB only) - will keep retrying");
     }
 
     m_Running = true;
@@ -70,6 +76,10 @@ bool ConnectionManager::Start(const Config& config, InputCallback onInput,
     if (m_WifiListen != INVALID_SOCKET) {
         m_WifiAcceptThread = std::thread(&ConnectionManager::AcceptLoop, this, m_WifiListen, TransportKind::Wifi);
     }
+
+    // Background self-heal: if the Wi-Fi listener never came up (orphaned port
+    // from a crashed server) or dies later, keep trying to rebind it.
+    m_WifiRebindThread = std::thread(&ConnectionManager::WifiRebindLoop, this);
 
     if (m_OnState) {
         m_OnState("USB listener on 127.0.0.1:" + std::to_string(m_UsbPort) +
@@ -80,6 +90,9 @@ bool ConnectionManager::Start(const Config& config, InputCallback onInput,
 
 void ConnectionManager::Stop() {
     m_Running = false;
+    // Let the self-heal thread exit before we touch the listener it manages,
+    // so it cannot race Stop()'s socket shutdown.
+    if (m_WifiRebindThread.joinable()) m_WifiRebindThread.join();
 
     if (m_UsbListen != INVALID_SOCKET) { closesocket(m_UsbListen); m_UsbListen = INVALID_SOCKET; }
     if (m_WifiListen != INVALID_SOCKET) { closesocket(m_WifiListen); m_WifiListen = INVALID_SOCKET; }
@@ -107,10 +120,42 @@ void ConnectionManager::AcceptLoop(SOCKET listenSocket, TransportKind kind) {
         SOCKET client = accept(listenSocket, reinterpret_cast<SOCKADDR*>(&clientAddr), &addrLen);
         if (client == INVALID_SOCKET) {
             if (!m_Running) return;
-            continue;
+            // Listener socket errored while still running -> it was lost/closed.
+            // Drop it so the rebind thread can revive Wi-Fi. Never do this for
+            // the critical USB loopback.
+            if (kind == TransportKind::Wifi) {
+                std::lock_guard<std::mutex> lock(m_WifiRebindMutex);
+                if (m_WifiListen == listenSocket) {
+                    closesocket(listenSocket);
+                    m_WifiListen = INVALID_SOCKET;
+                }
+            }
+            return;
         }
         // Handshake off the accept thread so a stalled client can't block new connections.
         std::thread(&ConnectionManager::HandleAccepted, this, client, kind).detach();
+    }
+}
+
+void ConnectionManager::WifiRebindLoop() {
+    while (m_Running) {
+        // Responsive sleep: ~3s total, polled in 100ms steps so Stop() is quick.
+        for (int i = 0; i < 30 && m_Running.load(); ++i) Sleep(100);
+        if (!m_Running.load()) break;
+
+        std::lock_guard<std::mutex> lock(m_WifiRebindMutex);
+        if (m_WifiListen != INVALID_SOCKET) continue; // already up
+
+        uint16_t wifiActual = 0;
+        SOCKET s = CreateListener("0.0.0.0", m_Config.wifiPort, wifiActual, /*exclusive=*/false);
+        if (s == INVALID_SOCKET) continue;
+
+        m_WifiListen = s;
+        // An old accept thread (if any) has already exited by the time we get
+        // here, since m_WifiListen was INVALID only because AcceptLoop retired it.
+        if (m_WifiAcceptThread.joinable()) m_WifiAcceptThread.join();
+        m_WifiAcceptThread = std::thread(&ConnectionManager::AcceptLoop, this, m_WifiListen, TransportKind::Wifi);
+        if (m_OnState) m_OnState("Wi-Fi listener on 0.0.0.0:" + std::to_string(m_Config.wifiPort) + " (recovered)");
     }
 }
 

@@ -72,7 +72,9 @@ private:
     void AcceptLoop(SOCKET listenSocket, TransportKind kind);
     void HandleAccepted(SOCKET socket, TransportKind kind);
     void OnSessionClosed(std::shared_ptr<ProtocolSession> session, const std::string& reason);
-    static SOCKET CreateListener(const char* bindAddr, uint16_t port, uint16_t& actualPort);
+    void WifiRebindLoop();
+    static SOCKET CreateListener(const char* bindAddr, uint16_t port, uint16_t& actualPort,
+                                 bool exclusive = true);
 
     Config m_Config;
     std::mutex m_ConfigMutex;   // guards width/height (updated on display hot-plug)
@@ -87,6 +89,8 @@ private:
     uint16_t m_UsbPort = 0;
     std::thread m_UsbAcceptThread;
     std::thread m_WifiAcceptThread;
+    std::thread m_WifiRebindThread;
+    std::mutex m_WifiRebindMutex; // guards m_WifiListen + m_WifiAcceptThread recreation
 
     std::mutex m_SessionMutex;
     std::map<DeviceId, RoleSlots> m_Sessions;
