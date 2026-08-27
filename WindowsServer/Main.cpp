@@ -1003,6 +1003,14 @@ int main(int argc, char* argv[]) {
                         now - waitStarted).count());
                 }
                 if (pendingDirty || keepalive) {
+                    // "Tablet -> PC" pure mirror mode: while the tablet mirrors its
+                    // own screen back (mirrorState==1) we must NOT keep pushing the
+                    // PC's forward video. Doing so feeds the PC image back into the
+                    // mirror (a confusing near-loop) and saturates the adb tunnel the
+                    // control agent launches over, dropping the forward session. Pause
+                    // only the per-frame encode+send; the session, heartbeat and
+                    // MSG_MIRROR_STATUS keep flowing, so resuming is instant.
+                    if (Status().mirrorState.load() == 0) {
                     bool force = connectionMgr.ConsumeKeyframeRequest();
                     std::vector<uint8_t> encoded;
                     bool isKeyframe = false;
@@ -1058,6 +1066,7 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
+                }  // end forward-video gate (mirrorState==0)
                 }
             }
 
