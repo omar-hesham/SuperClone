@@ -38,8 +38,12 @@ public:
 
     // Feeds one BGRA texture (must match Initialize dimensions). May return
     // true with empty output while a frame is still in the encoder pipeline.
+    // outAuAgeMs, when non-null, receives the age in ms of the access unit
+    // being returned (0 when none was returned) - measured from the moment
+    // the MFT produced it to now.
     bool EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
-                     std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe);
+                     std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe,
+                     ULONGLONG* outAuAgeMs = nullptr);
 
     void Cleanup();
 
@@ -96,7 +100,12 @@ private:
     UINT m_Fps = 60;
     LONGLONG m_NextTimestamp = 0;    // 100ns units
     int m_NeedInputCredits = 0;      // pending METransformNeedInput events
-    std::deque<std::pair<std::vector<uint8_t>, bool>> m_Ready; // encoded AUs (data, isKeyframe)
+    struct ReadyAu {
+        std::vector<uint8_t> data;
+        bool keyframe = false;
+        ULONGLONG readyTick = 0;
+    };
+    std::deque<ReadyAu> m_Ready;
     bool m_ForceIdrNext = false;     // backlog recovery: next input must be an IDR
     std::vector<uint8_t> m_SequenceHeader;
     bool m_MFStarted = false;

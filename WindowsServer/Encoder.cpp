@@ -554,14 +554,16 @@ void Encoder::HandleOutputEvent() {
             m_Ready.clear();
             m_ForceIdrNext = true;
         }
-        m_Ready.emplace_back(std::move(accessUnit), isKeyframe);
+        m_Ready.push_back(ReadyAu{ std::move(accessUnit), isKeyframe, GetTickCount64() });
     }
 }
 
 bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
-                          std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe) {
+                          std::vector<uint8_t>& outAccessUnit, bool& outIsKeyframe,
+                          ULONGLONG* outAuAgeMs) {
     outAccessUnit.clear();
     outIsKeyframe = false;
+    if (outAuAgeMs) *outAuAgeMs = 0;
     if (!m_Streaming || !pBgraTexture) return false;
 
     ID3D11Texture2D* nv12 = nullptr;
@@ -573,8 +575,9 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
     if (m_NeedInputCredits <= 0) {
         // Encoder genuinely busy - hand back whatever is ready and drop this frame.
         if (!m_Ready.empty()) {
-            outAccessUnit = std::move(m_Ready.front().first);
-            outIsKeyframe = m_Ready.front().second;
+            if (outAuAgeMs) *outAuAgeMs = GetTickCount64() - m_Ready.front().readyTick;
+            outAccessUnit = std::move(m_Ready.front().data);
+            outIsKeyframe = m_Ready.front().keyframe;
             m_Ready.pop_front();
             return true;
         }
@@ -614,8 +617,9 @@ bool Encoder::EncodeFrame(ID3D11Texture2D* pBgraTexture, bool forceKeyframe,
     if (m_Ready.empty()) PumpEvents(8, /*waitForInputCredit=*/false);
 
     if (!m_Ready.empty()) {
-        outAccessUnit = std::move(m_Ready.front().first);
-        outIsKeyframe = m_Ready.front().second;
+        if (outAuAgeMs) *outAuAgeMs = GetTickCount64() - m_Ready.front().readyTick;
+        outAccessUnit = std::move(m_Ready.front().data);
+        outIsKeyframe = m_Ready.front().keyframe;
         m_Ready.pop_front();
     }
     return true;
