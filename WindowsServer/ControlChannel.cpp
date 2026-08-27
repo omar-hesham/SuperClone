@@ -96,7 +96,11 @@ bool ControlChannel::QueryDisplaySize(int& w, int& h) {
         AdbResult r = RunAdbCommand(m_AdbPath, args, 8000);
         if (r.launched && !r.timedOut) {
             const std::string out = r.output;
-            size_t cur = out.find("cur=");
+            // Pick the DEFAULT display (mDisplayId=0), not our reverse-capture
+            // VirtualDisplay (a separate mDisplayId whose cur= is the encoder size,
+            // e.g. 1280x800). Anchor the cur= search after "mDisplayId=0".
+            size_t anchor = out.find("mDisplayId=0");
+            size_t cur = out.find("cur=", anchor == std::string::npos ? 0 : anchor);
             if (cur != std::string::npos) {
                 size_t i = cur + strlen("cur=");
                 while (i < out.size()) {
@@ -201,7 +205,7 @@ bool ControlChannel::LaunchAgent() {
     std::wstringstream cmd;
     cmd << L"-s " << Utf8ToWide(m_Serial)
         << L" shell CLASSPATH=/data/local/tmp/scln-agent.dex app_process /system/bin"
-        << L" com.superclone.control.Server scln-control " << m_DisplayW << L" " << m_DisplayH;
+        << L" com.superclone.control.Server server scln-control " << m_DisplayW << L" " << m_DisplayH;
     std::wstring fullCmd = L"\"" + m_AdbPath + L"\" " + cmd.str();
 
     SECURITY_ATTRIBUTES sa{};
