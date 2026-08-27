@@ -36,6 +36,18 @@ LRESULT ReverseRenderer::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED) Resize(LOWORD(lParam), HIWORD(lParam));
         return 0;
+    case WM_LBUTTONDOWN:
+        SetCapture(m_Window);
+        EmitPointer(0, int((short)LOWORD(lParam)), int((short)HIWORD(lParam)));
+        return 0;
+    case WM_MOUSEMOVE:
+        EmitPointer((wParam & MK_LBUTTON) ? 1 : 3,
+                    int((short)LOWORD(lParam)), int((short)HIWORD(lParam)));
+        return 0;
+    case WM_LBUTTONUP:
+        EmitPointer(2, int((short)LOWORD(lParam)), int((short)HIWORD(lParam)));
+        ReleaseCapture();
+        return 0;
     case WM_MOVE:
     case WM_CHECK_MONITOR:
         MoveOffForbiddenMonitor();
@@ -262,6 +274,11 @@ bool ReverseRenderer::PresentNv12(
     }
     const RECT source{ 0, 0, LONG(sourceWidth), LONG(sourceHeight) };
     const RECT target{ 0, 0, LONG(m_ClientWidth), LONG(m_ClientHeight) };
+    // Cache the letterbox rect so WndProc maps mouse events into it.
+    m_DestX = destination.left;
+    m_DestY = destination.top;
+    m_DestW = destination.right - destination.left;
+    m_DestH = destination.bottom - destination.top;
     D3D11_VIDEO_COLOR background{};
     background.RGBA.A = 1.0f;
     m_VideoContext->VideoProcessorSetOutputBackgroundColor(m_VideoProcessor, FALSE, &background);
@@ -378,6 +395,26 @@ void ReverseRenderer::PumpMessages() {
         TranslateMessage(&message);
         DispatchMessage(&message);
     }
+}
+
+void ReverseRenderer::SetPointerSink(
+        std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> fn) {
+    m_OnPointer = std::move(fn);
+}
+
+void ReverseRenderer::EmitPointer(uint8_t type, int x, int y) {
+    // Gate: only when a sink is wired and the mirror is alive (not disconnected
+    // or hidden behind the DRM notice). Pen/stylus pressure is later (K1b = mouse).
+    if (!m_OnPointer || m_Disconnected || m_DrmBlack) return;
+    float nx = 0.0f, ny = 0.0f;
+    if (m_DestW > 0 && m_DestH > 0) {
+        nx = float(x - m_DestX) / float(m_DestW);
+        ny = float(y - m_DestY) / float(m_DestH);
+    }
+    // Clamp: a drag that leaves the letterbox still ends cleanly at the edge.
+    nx = std::max(0.0f, std::min(1.0f, nx));
+    ny = std::max(0.0f, std::min(1.0f, ny));
+    m_OnPointer(type, nx, ny, 1.0f, false);
 }
 
 void ReverseRenderer::SetForbiddenMonitor(const std::wstring& deviceName) {

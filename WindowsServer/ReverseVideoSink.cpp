@@ -100,6 +100,15 @@ void ReverseVideoSink::SetIdrRequester(std::function<void()> fn) {
     m_RequestIdr = std::move(fn);
 }
 
+void ReverseVideoSink::SetPointerSink(
+        std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> fn) {
+    m_ControlEnabled = true;
+    m_Renderer.SetPointerSink(
+        [this, fn = std::move(fn)](uint8_t type, float nx, float ny, float pressure, bool stylus) {
+            if (m_ControlEnabled && fn) fn(type, nx, ny, pressure, stylus);
+        });
+}
+
 void ReverseVideoSink::RequestIdr() {
     const auto now = std::chrono::steady_clock::now();
     if (now - m_LastIdrRequest < std::chrono::milliseconds(300)) return;

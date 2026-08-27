@@ -6,6 +6,7 @@
 #include <dxgi.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -23,6 +24,11 @@ public:
     void Shutdown();
     void PumpMessages();
     bool PresentNv12(ID3D11Texture2D* texture, UINT subresource, UINT sourceWidth, UINT sourceHeight);
+
+    // Mouse -> tablet control. The sink is invoked with normalized 0..1
+    // coordinates mapped into the letterboxed video rect.
+    void SetPointerSink(std::function<void(uint8_t type, float nx, float ny,
+                                           float pressure, bool stylus)> fn);
     void ShowDisconnected(const std::string& reason);
     void SetForbiddenMonitor(const std::wstring& deviceName);
 
@@ -34,6 +40,7 @@ private:
     static constexpr UINT WM_CHECK_MONITOR = WM_APP + 0x51;
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    void EmitPointer(uint8_t type, int x, int y);
     bool CreateDeviceAndSwapChain();
     bool RecreateBackBuffer();
     bool EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight);
@@ -66,6 +73,15 @@ private:
     std::mutex m_MonitorMutex;
     std::wstring m_ForbiddenMonitor;
     std::atomic<uint64_t> m_Presented{ 0 };
+
+    // Letterboxed video destination rect (client coords), refreshed each
+    // PresentNv12 so WndProc can map mouse points into it.
+    int m_DestX = 0;
+    int m_DestY = 0;
+    int m_DestW = 0;
+    int m_DestH = 0;
+    std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> m_OnPointer;
+
     ID3D11Texture2D* m_DrmStaging = nullptr;
     UINT m_DrmStagingW = 0;
     UINT m_DrmStagingH = 0;

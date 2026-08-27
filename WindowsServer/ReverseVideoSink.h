@@ -41,6 +41,13 @@ public:
     ReverseSinkStats Stats() const;
     void SetIdrRequester(std::function<void()> fn);
 
+    // Wires the tablet-window mouse as a control pointer source. All pointer
+    // emission routes through m_ControlEnabled so a user on/off toggle (K2) can
+    // gate it later without touching the renderer. Default enabled.
+    void SetPointerSink(std::function<void(uint8_t type, float nx, float ny,
+                                            float pressure, bool stylus)> fn);
+    void SetControlEnabled(bool on) { m_ControlEnabled = on; }
+
 private:
     struct AccessUnit {
         uint8_t flags = 0;
@@ -75,6 +82,7 @@ private:
     uint64_t m_LastDecoderErrors = 0;
     std::function<void()> m_RequestIdr;
     std::chrono::steady_clock::time_point m_LastIdrRequest{};
+    bool m_ControlEnabled = true;
 };
 
 } // namespace superclone
