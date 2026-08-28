@@ -178,6 +178,32 @@ static void TestRevisionComparisonSurvivesWrapAround() {
     CHECK(RevisionAtLeast(7u, 5u), "ordinary ordering still holds");
 }
 
+static void TestUnsolicitedInProgressIsNotTerminal() {
+    // Task 7 has the tablet send unsolicited IN_PROGRESS pulses for the
+    // on-tablet "Mirror to PC" toggle - progress that answers no PC
+    // revision at all. The order JudgeStatus used to check in ("unsolicited
+    // first") treated any such pulse as terminal and let the caller install
+    // it as the present: zeroed width/height/fps/quarterTurns over a mirror
+    // that was actually still running at its real geometry - the live
+    // camera picture visibly un-rotating on screen for the length of the
+    // consent wait. IN_PROGRESS must never be terminal, solicited or not.
+    MirrorTracker t{};
+    t.hasPending = true;
+    t.pendingRevision = 7;
+    t.highestTerminalRevision = 6;
+
+    const auto forPending = JudgeStatus(t, MakeStatus(7, MIRROR_RESULT_IN_PROGRESS, true));
+    CHECK(forPending != StatusVerdict::ApplyTerminal, "unsolicited IN_PROGRESS is never terminal");
+    CHECK(forPending == StatusVerdict::ResetTimer,
+          "unsolicited IN_PROGRESS for the pending revision still resets the timer - "
+          "it is progress, not a reply");
+
+    const auto forOther = JudgeStatus(t, MakeStatus(3, MIRROR_RESULT_IN_PROGRESS, true));
+    CHECK(forOther != StatusVerdict::ApplyTerminal, "unsolicited IN_PROGRESS is never terminal, even off-revision");
+    CHECK(forOther == StatusVerdict::Drop,
+          "unsolicited IN_PROGRESS for a revision that is not pending is dropped, not applied");
+}
+
 static void TestUnsolicitedAcceptedEvenWhenStale() {
     // ApplyTerminal here does not license the caller to write status.revision
     // into highestTerminalRevision: an unsolicited status is accepted no
@@ -203,6 +229,7 @@ int main() {
     TestRolledBackCountsAsAnswered();
     TestLateReplyForPendingIsStillAccepted();
     TestProgressOnlyForThePendingRevision();
+    TestUnsolicitedInProgressIsNotTerminal();
     TestRevisionComparisonSurvivesWrapAround();
     TestUnsolicitedAcceptedEvenWhenStale();
     std::printf("\n%d checks, %d failures\n", g_Checks, g_Failures);

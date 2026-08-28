@@ -930,8 +930,18 @@ int main(int argc, char* argv[]) {
                 if (connectionMgr.SendMirrorRequest(req)) {
                     Status().desiredMode.store(wantMode);
                     Status().mirrorPending.store(true);
-                    mirrorTracker.hasPending = true;
+                    // pendingRevision before hasPending, always: both are
+                    // independently atomic, not a single atomic pair, so a
+                    // reader on the socket-reader thread could otherwise
+                    // observe hasPending already true against a
+                    // not-yet-updated pendingRevision left over from the
+                    // previous request. Writing the value first and
+                    // publishing the flag second means any thread that
+                    // sees hasPending==true is guaranteed (default
+                    // sequentially-consistent ordering) to see this
+                    // pendingRevision too.
                     mirrorTracker.pendingRevision = rev;
+                    mirrorTracker.hasPending = true;
                     mirrorRequestDeadline = std::chrono::steady_clock::now()
                                           + std::chrono::seconds(8);
                     std::cout << "[mirror] #" << rev << " mode=" << wantMode
