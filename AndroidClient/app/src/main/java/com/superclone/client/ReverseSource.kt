@@ -14,11 +14,13 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.SurfaceHolder
 import androidx.core.content.ContextCompat
+import java.util.concurrent.TimeUnit
 import kotlin.math.absoluteValue
 
 /**
@@ -83,7 +85,6 @@ class ScreenSource(
 class CameraSource(
     private val context: Context,
     private val facing: Int,
-    private val callbackHandler: Handler,
 ) : ReverseSource {
     override val label: String =
         if (facing == CameraCharacteristics.LENS_FACING_FRONT) "camera-front" else "camera-back"
@@ -93,13 +94,28 @@ class CameraSource(
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
 
+    // Camera2 delivers its callbacks on the handler we give it, and start()
+    // blocks until the session is configured. Handing it the main looper - as
+    // this first did - means the thread waiting for the callback is the same
+    // thread that would have to run it, so it waits forever and Android kills
+    // the app. Its own thread cannot deadlock against the caller, whichever
+    // thread that turns out to be.
+    private var cameraThread: HandlerThread? = null
+    private var callbackHandler: Handler? = null
+
     override fun start(surface: Surface, width: Int, height: Int): Boolean {
+        val thread = HandlerThread("scln-camera").apply { start() }
+        cameraThread = thread
+        val handler = Handler(thread.looper)
+        callbackHandler = handler
+
         // The activity owns the permission prompt; we only report the failure so
         // reverse mode degrades instead of crashing on a missing grant.
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
             Log.e(tag, "CAMERA permission missing - cannot start")
+            stop()
             return false
         }
 
@@ -111,11 +127,13 @@ class CameraSource(
             }
         } catch (e: CameraAccessException) {
             Log.e(tag, "Cannot enumerate cameras: ${e.message}")
+            stop()
             return false
         }
 
         if (cameraId == null) {
             Log.e(tag, "No camera with facing=$facing")
+            stop()
             return false
         }
 
@@ -124,11 +142,13 @@ class CameraSource(
                 .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         } catch (e: CameraAccessException) {
             Log.e(tag, "Cannot read characteristics for $cameraId: ${e.message}")
+            stop()
             return false
         }
 
         if (map == null) {
             Log.e(tag, "StreamConfigurationMap is null for $cameraId")
+            stop()
             return false
         }
 
@@ -206,19 +226,27 @@ class CameraSource(
             manager.openCamera(cameraId, deviceCallback, callbackHandler)
         } catch (e: CameraAccessException) {
             Log.e(tag, "openCamera failed: ${e.message}")
+            stop()
             return false
         } catch (e: SecurityException) {
             Log.e(tag, "openCamera denied (security): ${e.message}")
+            stop()
             return false
         }
 
         // Block until the session callback fires so a true return guarantees
         // frames are already en route to the encoder surface.
-        try { sessionLatch.await() } catch (_: InterruptedException) {
+        // Bounded: a camera that never answers must fail the start rather than
+        // hold the caller indefinitely.
+        val answered = try {
+            sessionLatch.await(CONFIGURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            false
         }
+        if (!answered) Log.e(tag, "camera did not configure within ${CONFIGURE_TIMEOUT_MS}ms")
 
-        if (!configured) {
+        if (!answered || !configured) {
             stop()
             return false
         }
@@ -233,6 +261,15 @@ class CameraSource(
         captureSession = null
         try { cameraDevice?.close() } catch (_: Exception) {}
         cameraDevice = null
+        // After the device is closed no further callbacks can arrive, so the
+        // thread that would have run them can go.
+        cameraThread?.quitSafely()
+        cameraThread = null
+        callbackHandler = null
+    }
+
+    private companion object {
+        const val CONFIGURE_TIMEOUT_MS = 5_000L
     }
 
     /**

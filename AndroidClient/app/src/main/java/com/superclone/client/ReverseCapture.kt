@@ -92,7 +92,6 @@ class ReverseCapture(
                         android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     else
                         android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK,
-                    callbackHandler,
                 )
             }
         }
