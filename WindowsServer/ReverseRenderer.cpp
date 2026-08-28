@@ -306,9 +306,14 @@ bool ReverseRenderer::EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight) 
     desc.InputHeight = sourceHeight;
     desc.OutputWidth = m_ClientWidth;
     desc.OutputHeight = m_ClientHeight;
-    desc.InputFrameRate.Numerator = 30;
+    // Input and output rate must match: we present each decoded frame once and
+    // never convert cadence, so any difference would invite the driver to
+    // interpolate or drop. The figure itself is only a hint - it was 30 here
+    // while the decoder declared 60, which is the kind of disagreement that
+    // makes a pipeline stutter for reasons nothing in it admits to.
+    desc.InputFrameRate.Numerator = 60;
     desc.InputFrameRate.Denominator = 1;
-    desc.OutputFrameRate.Numerator = 30;
+    desc.OutputFrameRate.Numerator = 60;
     desc.OutputFrameRate.Denominator = 1;
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
     if (FAILED(m_VideoDevice->CreateVideoProcessorEnumerator(&desc, &m_VideoEnum)) ||

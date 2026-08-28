@@ -169,6 +169,9 @@ bool ReverseVideoReceiver::ConfigureInput() {
     if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    // A ceiling the MFT can size itself against, not a promise about cadence -
+    // actual timing rides on each sample's arrival timestamp. Kept equal to the
+    // video processor's rate so the two halves of the pipeline agree.
     if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, 60, 1);
     if (SUCCEEDED(hr)) hr = m_Decoder->SetInputType(0, type, 0);
     ReleaseCom(type);
@@ -213,6 +216,10 @@ void ReverseVideoReceiver::RestartStream() {
     m_Decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     m_InputCredits = 0;
     m_Decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    // The decoder is being told a new stream begins, so the sample timeline
+    // begins with it. Carrying the old origin across would hand the fresh
+    // stream timestamps from minutes ago.
+    m_HaveFirstArrival = false;
     if (m_Async) PumpAsyncEvents(100);
 }
 
@@ -246,8 +253,24 @@ bool ReverseVideoReceiver::FeedAccessUnit(
         hr = buffer->SetCurrentLength(DWORD(len));
     }
     if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(LONGLONG(sequence) * 166666LL);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(166666LL);
+    // Timestamp from when the frame actually arrived, not from its sequence
+    // number times a nominal frame interval. The old form asserted a perfect
+    // 60 fps cadence: at 30 fps it claimed frames were twice as fresh as they
+    // were, and the "max fps" profile has no fixed cadence at all, so no
+    // constant here could be right. Arrival time is true for every profile.
+    if (SUCCEEDED(hr)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_HaveFirstArrival) {
+            m_FirstArrival = now;
+            m_HaveFirstArrival = true;
+        }
+        const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               now - m_FirstArrival).count();
+        hr = sample->SetSampleTime(LONGLONG(since / 100));   // 100ns units
+    }
+    // Deliberately no SetSampleDuration: we do not know how long this frame will
+    // be shown, and guessing made the decoder pace a live stream against a
+    // cadence that did not exist.
     if (SUCCEEDED(hr) && configAndIdr) hr = sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
     if (SUCCEEDED(hr)) hr = m_Decoder->ProcessInput(0, sample, 0);
     if (hr == MF_E_NOTACCEPTING && !m_Async) {

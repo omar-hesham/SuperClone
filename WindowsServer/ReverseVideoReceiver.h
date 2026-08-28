@@ -6,6 +6,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 
@@ -58,6 +59,10 @@ private:
     bool m_Async = false;
     bool m_HaveOutputType = false;
     bool m_HaveConfig = false;
+    // Sample times are measured from the first access unit of the stream, so the
+    // timeline reflects real arrival rather than an assumed frame rate.
+    bool m_HaveFirstArrival = false;
+    std::chrono::steady_clock::time_point m_FirstArrival{};
     int m_InputCredits = 0;
     std::atomic<uint64_t> m_Errors{ 0 };
     std::atomic<uint64_t> m_Decoded{ 0 };
