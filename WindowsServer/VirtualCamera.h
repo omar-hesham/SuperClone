@@ -42,9 +42,6 @@ public:
     // here so no other stage has to know about it.
     bool Publish(ID3D11DeviceContext* context, ID3D11Texture2D* stagingBgra);
 
-    // Where the DLL was found, for the log. Empty when it was not.
-    const std::wstring& ModulePath() const { return m_ModulePath; }
-
 private:
     bool LoadModule();
     // Drops the camera and keeps the module: Start() is a per-frame caller.
