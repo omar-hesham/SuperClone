@@ -90,12 +90,25 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != 4711) return
         if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            startPendingProjectionIfReady()
+            if (reconfigureAfterPermission) {
+                reconfigureAfterPermission = false
+                reverseService?.reconfigure(pendingMirrorProfile, pendingMirrorSource)
+                reportMirrorStatus(reverseService?.isCapturing == true)
+            } else {
+                startPendingProjectionIfReady()
+            }
         } else {
             // Say so rather than leaving a request that quietly never starts.
-            pendingProjectionResult = null
-            connectionManager?.sendMirrorStatus(0)
-            updateMirrorUi(false, "Camera permission denied")
+            // A refused switch leaves the mirror on whatever it was showing,
+            // and the PC hears the source that is actually running.
+            if (reconfigureAfterPermission) {
+                reconfigureAfterPermission = false
+                reportMirrorStatus(reverseService?.isCapturing == true)
+            } else {
+                pendingProjectionResult = null
+                connectionManager?.sendMirrorStatus(0)
+            }
+            updateMirrorUi(reverseService?.isCapturing == true, "Camera permission denied")
         }
     }
 
@@ -104,6 +117,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // survive until the user answers.
     private var pendingMirrorProfile = Protocol.MIRROR_PROFILE_SMOOTH
     private var pendingMirrorSource = Protocol.MIRROR_SRC_SCREEN
+    // A source change that is waiting on the camera grant, to be applied once
+    // the user answers rather than dropped on the floor.
+    private var reconfigureAfterPermission = false
 
     /**
      * Tells the PC what the mirror is actually delivering, not what was asked
@@ -425,6 +441,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 val service = reverseService
                                 if (service?.isCapturing != true) {
                                     connectionManager?.sendMirrorStatus(0)
+                                    return@runOnUiThread
+                                }
+                                // Switching to a camera needs the runtime grant
+                                // just as much as starting on one does. Only the
+                                // start path asked for it, so picking a camera on
+                                // a running mirror failed on a missing permission
+                                // and silently rolled back to the screen - the
+                                // dashboard kept saying "screen" and never said
+                                // why. Ask, and apply the change once answered.
+                                if (!ensureCameraPermission()) {
+                                    reconfigureAfterPermission = true
                                     return@runOnUiThread
                                 }
                                 service.reconfigure(profile, source)
@@ -883,7 +910,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (pendingMirrorSource == Protocol.MIRROR_SRC_SCREEN) return true
         val granted = checkSelfPermission(android.Manifest.permission.CAMERA) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!granted) requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 4711)
+        if (!granted) {
+            // While mirroring, this activity has deliberately stepped aside so
+            // the tablet's own screen is what gets captured. A permission dialog
+            // asked for from back there is not something the user can answer, so
+            // come forward first - the same thing the projection consent does.
+            bringActivityToForeground()
+            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 4711)
+        }
         return granted
     }
 
