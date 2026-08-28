@@ -300,13 +300,14 @@ class ReverseCapture(
 
     private fun chooseEncoder(): EncoderChoice? {
         val sizes = arrayOf(
+            2456 to 1600,   // native, 1:1, sharpest
+            1920 to 1200,   // Full HD+ (tablet aspect)
+            1920 to 1080,
             1280 to 800,
             1280 to 720,
             1152 to 720,
             1024 to 640,
             960 to 600,
-            960 to 540,
-            854 to 480,
         )
         val levelLimits = arrayOf(
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1620, 40500),
@@ -315,6 +316,9 @@ class ReverseCapture(
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8192, 245760),
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8192, 245760),
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8704, 522240),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel5, 22080, 589824),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel51, 36864, 983040),
+            AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel52, 36864, 2073600),
         )
         val profiles = intArrayOf(
             MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
@@ -356,11 +360,16 @@ class ReverseCapture(
                     }
                 }
                 if (chosenLevel == 0) continue
-                // ~10 Mbit at 30 fps; roughly double to ~17 Mbit at 60 fps for clean
-                // motion, still CBR, still clamped to the codec's bitrate range.
-                val targetBitrate = if (fps >= 60) 17_000_000 else 10_000_000
+                // Bitrate scales with pixels and fps. ~0.10 bits/pixel/frame:
+                //   1280x800@60  -> ~6 Mbit  (clamped up to 10 Mbit floor)
+                //   1920x1200@60 -> ~14 Mbit
+                //   2456x1600@60 -> ~24 Mbit
+                // CBR, GOP=1s, KEY_REPEAT_PREVIOUS_FRAME_AFTER, max-fps-to-encoder
+                // kept as-is. Clamp to a 10 Mbit floor and the codec's bitrate range.
+                val floor = 10_000_000
+                val targetBitrate = (width.toLong() * height * fps * 0.10).toInt()
                 val bitrate = targetBitrate.coerceIn(
-                    video.bitrateRange.lower,
+                    maxOf(floor, video.bitrateRange.lower),
                     video.bitrateRange.upper,
                 )
                 return EncoderChoice(info.name, width, height, fps, bitrate, chosenProfile, chosenLevel)
