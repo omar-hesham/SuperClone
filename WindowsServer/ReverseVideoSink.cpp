@@ -50,7 +50,13 @@ void ReverseVideoSink::Enqueue(
         std::lock_guard<std::mutex> lock(m_Mutex);
         if (!m_Running) return;
         if ((flags & FLAG_VIDEO_CONFIG) != 0) {
-            m_Dropped += m_Queue.size();
+            // A new keyframe supersedes whatever is still queued: it can be
+            // decoded on its own, so anything ahead of it is now pointless to
+            // send through. Counted apart from overflow because it is routine -
+            // it happens once a second at this GOP length, and folding it into
+            // the shed counter made the health warning fire constantly on a
+            // link that was perfectly fine.
+            m_Superseded += m_Queue.size();
             m_Queue.clear();
         } else if (m_Queue.size() >= MAX_QUEUED_AUS) {
             // Shed forward to the next keyframe rather than lifting one access
@@ -181,6 +187,7 @@ void ReverseVideoSink::LogDiagnostics() {
     const uint64_t decoded = m_Receiver.DecodedFrames();
     const uint64_t presented = m_Renderer.PresentedFrames();
     const uint64_t dropped = m_Dropped.load();
+    const uint64_t superseded = m_Superseded.load();
     size_t queued = 0;
     size_t highWater = 0;
     {
@@ -193,9 +200,11 @@ void ReverseVideoSink::LogDiagnostics() {
     const int decodedRate = int((decoded - m_LastDiagDecoded) / elapsed + 0.5);
     const int presentedRate = int((presented - m_LastDiagPresented) / elapsed + 0.5);
     const int droppedRate = int((dropped - m_LastDiagDropped) / elapsed + 0.5);
+    const int supersededRate = int((superseded - m_LastDiagSuperseded) / elapsed + 0.5);
     std::cout << "[reverse] decoded=" << decodedRate
               << " presented=" << presentedRate
               << " dropped=" << droppedRate
+              << " superseded=" << supersededRate
               << " queue=" << queued
               << " peak=" << highWater << "/" << MAX_QUEUED_AUS
               << " decoderErrors=" << decoderErrors << std::endl;
@@ -210,6 +219,7 @@ void ReverseVideoSink::LogDiagnostics() {
     m_LastDiagDecoded = decoded;
     m_LastDiagPresented = presented;
     m_LastDiagDropped = dropped;
+    m_LastDiagSuperseded = superseded;
 }
 
 void ReverseVideoSink::WorkerLoop() {

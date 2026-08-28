@@ -92,6 +92,9 @@ private:
     ReverseVideoReceiver m_Receiver;
     std::atomic<uint64_t> m_Enqueued{ 0 };
     std::atomic<uint64_t> m_Dropped{ 0 };
+    // Queued frames a fresh keyframe made pointless to send. Routine, and kept
+    // apart from m_Dropped so the "link is not keeping up" warning means it.
+    std::atomic<uint64_t> m_Superseded{ 0 };
     std::atomic<uint64_t> m_PresentationErrors{ 0 };
     std::atomic<uint64_t> m_ReceivedBytes{ 0 };
     // Deepest the queue got since the last diagnostic line. A burst that filled
@@ -103,6 +106,7 @@ private:
     uint64_t m_LastDiagDecoded = 0;
     uint64_t m_LastDiagPresented = 0;
     uint64_t m_LastDiagDropped = 0;
+    uint64_t m_LastDiagSuperseded = 0;
     std::function<void()> m_RequestIdr;
     std::chrono::steady_clock::time_point m_LastIdrRequest{};
 };
