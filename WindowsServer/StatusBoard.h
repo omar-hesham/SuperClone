@@ -27,50 +27,32 @@ struct StatusBoard {
     std::atomic<bool> pauseRequested{ false };
     std::atomic<bool> quitRequested{ false };
 
-    // Reverse-mirror (tablet screen -> PC window) direction control.
+    // The reverse pipeline, as one state.
     //
-    // Three values, because conflating them is what let the window claim a
-    // mirror that was not running. A click is a *request*; the tablet deciding
-    // it is capturing is the *applied* state; and only the applied state may
-    // pause forward encoding.
+    // Direction and source used to be separate fields with separate messages
+    // and separate apply paths, and nothing owned the combination - which is
+    // where every defect came from. A single mode cannot hold a contradiction.
     //
-    //   directionRequest : -1 none, 0 request stop, 1 request start. The UI
-    //                      thread stores a request here; Main's loop sends it
-    //                      (no networking from the UI thread) and resets it.
-    //   mirrorDesired    : the last request we actually got onto the wire.
-    //   mirrorState      : 0 stopped, 1 capturing - confirmed by the tablet.
-    //   mirrorPending    : a request is in flight and unconfirmed. The window
-    //                      shows this rather than pretending the click landed.
-    //   mirrorRequestId  : increments per request, so the log can tell two
-    //                      requests apart. It is NOT echoed by the tablet -
-    //                      staleness is handled by mirrorPending and its
-    //                      timeout, which close over one request at a time.
-    std::atomic<int>  mirrorState{ 0 };
-    std::atomic<int>  mirrorDesired{ 0 };
-    std::atomic<bool> mirrorPending{ false };
-    std::atomic<unsigned> mirrorRequestId{ 0 };
-    std::atomic<int>  directionRequest{ -1 };
-
-    // What the tablet should capture and how. mirrorSource picks the screen or
-    // one of the cameras - the tablet as a webcam is the same pipeline with a
-    // different source. mirrorProfile is the quality; see MIRROR_PROFILE_*.
-    //
-    // The applied* values are what the tablet reported back, which is not
-    // always what was asked: the encoder falls back when a profile does not
-    // fit, and showing the request instead of the result is how the dashboard
-    // came to display a resolution that was never encoded.
-    std::atomic<int>  mirrorSource{ 0 };
-    std::atomic<int>  mirrorProfile{ 0 };
-    std::atomic<int>  appliedSource{ 0 };
-    std::atomic<int>  appliedProfile{ 0 };
+    //   modeRequest    : -1 none, else the mode the UI thread wants. The UI
+    //                    never touches the network; Main's loop picks this up.
+    //   desired*       : what we asked for, and the revision we asked it under.
+    //   applied*       : what the tablet says is running. The window renders
+    //                    this and nothing else.
+    //   mirrorPending  : a request the tablet has not answered. Shown as
+    //                    pending rather than as fact.
+    std::atomic<int>      modeRequest{ -1 };
+    std::atomic<int>      desiredMode{ 0 };
+    std::atomic<int>      desiredProfile{ 0 };
+    std::atomic<unsigned> desiredRevision{ 0 };
+    std::atomic<int>      appliedMode{ 0 };
+    std::atomic<int>      appliedProfile{ 0 };
     std::atomic<unsigned> appliedWidth{ 0 };
     std::atomic<unsigned> appliedHeight{ 0 };
     std::atomic<unsigned> appliedFps{ 0 };
-    // Quarter turns the reverse picture needs; non-zero only for a camera.
     std::atomic<unsigned> appliedRotation{ 0 };
-    // Set when a click changed source/profile on a running mirror, so the loop
-    // sends a reconfigure rather than a start.
-    std::atomic<bool> mirrorConfigRequest{ false };
+    std::atomic<int>      appliedResult{ 0 };
+    std::atomic<int>      appliedReason{ 0 };
+    std::atomic<bool>     mirrorPending{ false };
 
     // Settings the user can change while it runs. Applying them means rebuilding
     // the encoder, so the pipeline waits for applyRequested rather than reacting

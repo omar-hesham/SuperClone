@@ -198,7 +198,10 @@ public:
                 MirrorStatusCallback onMirrorStatus, ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
-    bool SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile);
+    // Sends the request encoded exactly as EncodeMirrorRequest would - see
+    // Protocol.h's Mirror request/status comment for why the whole state is
+    // resent each time rather than a delta.
+    bool SendMirrorRequest(const MirrorRequest& request);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
 

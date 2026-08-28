@@ -1,6 +1,7 @@
 #include "AppUi.h"
 #include "StatusBoard.h"
 #include "CaptureManager.h"
+#include "Protocol.h"
 #include "resource.h"
 
 #include <shellapi.h>
@@ -10,6 +11,8 @@
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Gdi32.lib")
+
+using namespace superclone;
 
 StatusBoard& Status() {
     static StatusBoard board;
@@ -58,8 +61,9 @@ HFONT g_FontBig = nullptr;
 HWND  g_Pause = nullptr;
 HWND  g_Display = nullptr;
 NOTIFYICONDATAW g_Tray{};
-// Last direction radio selection we painted from mirrorState, so WM_TIMER only
-// re-syncs when the actual mirror state changes (not every 500ms tick).
+// Last applied mode (MIRROR_MODE_*) we painted the direction/source radios
+// from, so WM_TIMER only re-syncs when the tablet's actual mode changes (not
+// every 500ms tick). -1 is not a valid mode, so the first tick always syncs.
 int g_LastMirrorRadio = -1;
 // Same idea for the quality radio: only repaint it when the applied profile
 // actually changes, so a fallback corrects the button without fighting a click.
@@ -115,6 +119,22 @@ HBRUSH BackgroundBrush() {
     return brush;
 }
 
+// The tablet names why a mode did not apply. The number belongs in the log;
+// what reaches the window is a sentence.
+static const wchar_t* ReasonText(int reason) {
+    switch (reason) {
+    case MIRROR_REASON_CAMERA_PERMISSION:   return L"Camera permission was refused";
+    case MIRROR_REASON_CAMERA_UNAVAILABLE:  return L"The camera is in use by another app";
+    case MIRROR_REASON_PROFILE_UNSUPPORTED: return L"The tablet cannot encode that quality";
+    case MIRROR_REASON_ENCODER_FAILED:      return L"The tablet's encoder would not start";
+    case MIRROR_REASON_CONSENT_DENIED:      return L"Screen sharing was not allowed";
+    case MIRROR_REASON_ACTIVITY_UNAVAILABLE:return L"The tablet app could not come forward";
+    case MIRROR_REASON_TABLET_TIMEOUT:      return L"The tablet took too long";
+    case MIRROR_REASON_THERMAL:             return L"The tablet is too hot for that mode";
+    default:                                return nullptr;
+    }
+}
+
 void DrawStatus(HWND hwnd, HDC dc) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -124,7 +144,8 @@ void DrawStatus(HWND hwnd, HDC dc) {
     StatusBoard& s = Status();
     const bool connected = s.clientConnected.load();
     const bool paused = s.pauseRequested.load();
-    const bool mirroring = s.mirrorState.load() == 1;
+    const int appliedMode = s.appliedMode.load();
+    const bool mirroring = appliedMode != MIRROR_MODE_FORWARD;
     const bool mirrorPending = s.mirrorPending.load();
 
     // Headline: the one thing worth reading from across the room. A request in
@@ -139,9 +160,13 @@ void DrawStatus(HWND hwnd, HDC dc) {
         SetTextColor(dc, connected ? (paused ? RGB(230, 180, 60) : RGB(90, 210, 120))
                                    : RGB(190, 90, 90));
     }
+    // While pending, "starting" vs "stopping" reads off what was ASKED for
+    // (desiredMode), not what is applied yet - that is the whole point of
+    // "pending".
     const wchar_t* headline =
-        mirrorPending ? (s.mirrorDesired.load() ? L"Starting the mirror…"
-                                                : L"Stopping the mirror…")
+        mirrorPending ? (s.desiredMode.load() != MIRROR_MODE_FORWARD
+                              ? L"Starting the mirror…"
+                              : L"Stopping the mirror…")
                       : (mirroring ? L"Mirroring tablet"
                                    : (!connected ? L"Waiting for the tablet"
                                                  : (paused ? L"Paused" : L"Connected")));
@@ -174,13 +199,22 @@ void DrawStatus(HWND hwnd, HDC dc) {
     line(L"Display", buf);
 
     if (mirroring) {
-        const int src = s.appliedSource.load();
-        line(L"Showing", src == 1 ? L"Tablet front camera -> PC"
-                       : src == 2 ? L"Tablet back camera -> PC"
-                                  : L"Tablet screen -> PC");
+        line(L"Showing", appliedMode == MIRROR_MODE_REVERSE_FRONT_CAMERA
+                             ? L"Tablet front camera -> PC"
+                       : appliedMode == MIRROR_MODE_REVERSE_BACK_CAMERA
+                             ? L"Tablet back camera -> PC"
+                             : L"Tablet screen -> PC");
     } else {
         const std::string showing = s.GetText(&s.showingTarget);
         line(L"Showing", showing.empty() ? L"-" : Widen(showing));
+    }
+
+    // Availability, not a setting. A camera image is not the tablet's screen,
+    // so control has nothing to point at while one is the source.
+    if (mirroring) {
+        line(L"Control", appliedMode == MIRROR_MODE_REVERSE_SCREEN
+                             ? L"Mouse and keyboard"
+                             : L"Unavailable with a camera");
     }
 
     const std::string enc = s.GetText(&s.encoderName);
@@ -215,11 +249,17 @@ void DrawStatus(HWND hwnd, HDC dc) {
     TextOutW(dc, 24, 460, L"FORWARD QUALITY", 15);
     TextOutW(dc, 24, 514, L"WHAT THE TABLET SHOWS", 21);
 
-    const std::string note = s.GetText(&s.note);
-    if (!note.empty()) {
-        SetTextColor(dc, RGB(150, 158, 172));
-        const std::wstring w = Widen(note);
-        TextOutW(dc, 24, 632, w.c_str(), int(w.size()));
+    const wchar_t* reason = ReasonText(s.appliedReason.load());
+    if (reason) {
+        SetTextColor(dc, RGB(230, 180, 60));
+        TextOutW(dc, 24, 632, reason, int(wcslen(reason)));
+    } else {
+        const std::string note = s.GetText(&s.note);
+        if (!note.empty()) {
+            SetTextColor(dc, RGB(150, 158, 172));
+            const std::wstring w = Widen(note);
+            TextOutW(dc, 24, 632, w.c_str(), int(w.size()));
+        }
     }
 }
 
@@ -293,26 +333,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int savedQuality = Status().quality.load();
         const int savedTarget = Status().displayTarget.load();
         const int savedTransport = Status().transportPolicy.load();
-        const int savedMirror = Status().mirrorState.load();
+        // The persisted mode drives both rows: direction is just "is it the
+        // forward mode or not", and source is whichever reverse mode it is.
+        const int savedMirrorMode = Status().desiredMode.load();
+        const bool savedMirroring = savedMirrorMode != MIRROR_MODE_FORWARD;
         CheckRadioButton(hwnd, kIdConnAuto, kIdConnWifi,
                           savedTransport == 1 ? kIdConnUsb
                           : (savedTransport == 2 ? kIdConnWifi : kIdConnAuto));
         CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc,
-                          savedMirror ? kIdDirToPc : kIdDirToTablet);
-        g_LastMirrorRadio = savedMirror ? kIdDirToPc : kIdDirToTablet;
+                          savedMirroring ? kIdDirToPc : kIdDirToTablet);
+        g_LastMirrorRadio = savedMirrorMode;
         CheckRadioButton(hwnd, kIdModeDraw, kIdModeView,
                           savedMode == 1 ? kIdModeView : kIdModeDraw);
         CheckRadioButton(hwnd, kIdQSharp, kIdQSmooth,
                           savedQuality == 1 ? kIdQBalanced
                           : (savedQuality == 2 ? kIdQSmooth : kIdQSharp));
-        const int savedSource = Status().mirrorSource.load();
+        // Screen is the neutral default while forward - there is no reverse
+        // source yet, but the row still needs something checked.
         CheckRadioButton(hwnd, kIdSrcScreen, kIdSrcBack,
-                          savedSource == 1 ? kIdSrcFront
-                          : (savedSource == 2 ? kIdSrcBack : kIdSrcScreen));
-        const int savedProfile = Status().mirrorProfile.load();
+                          savedMirrorMode == MIRROR_MODE_REVERSE_FRONT_CAMERA ? kIdSrcFront
+                          : (savedMirrorMode == MIRROR_MODE_REVERSE_BACK_CAMERA ? kIdSrcBack
+                                                                                : kIdSrcScreen));
+        const int savedProfile = Status().desiredProfile.load();
         CheckRadioButton(hwnd, kIdMq60, kIdMqMax,
-                          savedProfile == 1 ? kIdMqSharp
-                          : (savedProfile == 2 ? kIdMqMax : kIdMq60));
+                          savedProfile == MIRROR_PROFILE_SHARP ? kIdMqSharp
+                          : (savedProfile == MIRROR_PROFILE_MAX ? kIdMqMax : kIdMq60));
         SendMessageW(g_Display, CB_SETCURSEL, WPARAM(savedTarget), 0);
         (void)draw; (void)sharp; (void)connAuto; (void)dirToTablet;
         (void)srcScreen; (void)mq60;
@@ -348,24 +393,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                            : (id == kIdConnUsb ? 1 : 2));
             Status().applyRequested.store(true);
         } else if (id == kIdDirToTablet) {
-            // PC -> Tablet: request the tablet stop mirroring to the PC.
-            Status().directionRequest.store(0);
+            Status().modeRequest.store(MIRROR_MODE_FORWARD);
             Status().applyRequested.store(true);
         } else if (id == kIdDirToPc) {
-            // Tablet -> PC: request the tablet start mirroring to the PC.
-            Status().directionRequest.store(1);
+            // The direction row picks "reverse"; which reverse is whatever the
+            // source row already says, so the two rows never disagree.
+            const int src = Status().desiredMode.load();
+            Status().modeRequest.store(
+                src == MIRROR_MODE_FORWARD ? MIRROR_MODE_REVERSE_SCREEN : src);
             Status().applyRequested.store(true);
         } else if (id == kIdSrcScreen || id == kIdSrcFront || id == kIdSrcBack) {
-            // Screen or camera. On a running mirror this is a reconfigure, so
-            // the tablet keeps its consent instead of asking again; while it is
-            // off, the choice simply rides along with the next start.
-            Status().mirrorSource.store(id == kIdSrcScreen ? 0
-                                        : (id == kIdSrcFront ? 1 : 2));
-            Status().mirrorConfigRequest.store(true);
+            // Choosing a source implies the reverse direction: there is no
+            // sense in which the tablet sends its camera to itself, so the
+            // direction row follows rather than having to be set as well.
+            Status().modeRequest.store(
+                id == kIdSrcScreen ? MIRROR_MODE_REVERSE_SCREEN
+                : id == kIdSrcFront ? MIRROR_MODE_REVERSE_FRONT_CAMERA
+                                    : MIRROR_MODE_REVERSE_BACK_CAMERA);
             Status().applyRequested.store(true);
         } else if (id == kIdMq60 || id == kIdMqSharp || id == kIdMqMax) {
-            Status().mirrorProfile.store(id == kIdMq60 ? 0 : (id == kIdMqSharp ? 1 : 2));
-            Status().mirrorConfigRequest.store(true);
+            Status().desiredProfile.store(
+                id == kIdMq60 ? MIRROR_PROFILE_SMOOTH
+                : id == kIdMqSharp ? MIRROR_PROFILE_SHARP : MIRROR_PROFILE_MAX);
+            // A profile change is a transition in its own right, so it is
+            // requested the same way a mode change is.
+            Status().modeRequest.store(Status().desiredMode.load());
             Status().applyRequested.store(true);
         } else if (id == kIdHide) {
             ShowWindow(hwnd, SW_HIDE);
@@ -404,35 +456,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (SendMessageW(g_Display, CB_GETCURSEL, 0, 0) != target) {
             SendMessageW(g_Display, CB_SETCURSEL, WPARAM(target), 0);
         }
-        // Keep the direction radio in sync with the live mirror state reported
+        // Keep the direction/source radios in sync with the live mode reported
         // by the tablet, but only when it actually CHANGES. CheckRadioButton
         // does not emit WM_COMMAND, so re-applying the same state every tick is
-        // safe, yet doing so while the user's click is still in flight (mirror
+        // safe, yet doing so while the user's click is still in flight (applied
         // state lags the request) would yank the radio back off their choice.
         // While a request is pending the user's click stands - that is what the
         // pending headline is telling them. Once it resolves, whether by the
-        // tablet answering, timing out, or failing to send, the radio follows
-        // the applied state, so a request that did not happen rolls itself back
+        // tablet answering, timing out, or failing to send, the radios follow
+        // the applied mode, so a request that did not happen (or that rolled
+        // back to a different mode than asked) rolls the radios back with it
         // instead of leaving the window asserting something untrue.
         if (!s.mirrorPending.load()) {
-            const int mirror = s.mirrorState.load();
-            const int wantRadio = mirror ? kIdDirToPc : kIdDirToTablet;
-            if (wantRadio != g_LastMirrorRadio) {
-                CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc, wantRadio);
-                g_LastMirrorRadio = wantRadio;
+            const int applied = s.appliedMode.load();
+            if (applied != g_LastMirrorRadio) {
+                const bool mirror = applied != MIRROR_MODE_FORWARD;
+                CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc,
+                                  mirror ? kIdDirToPc : kIdDirToTablet);
+                if (mirror) {
+                    CheckRadioButton(hwnd, kIdSrcScreen, kIdSrcBack,
+                                      applied == MIRROR_MODE_REVERSE_FRONT_CAMERA ? kIdSrcFront
+                                      : (applied == MIRROR_MODE_REVERSE_BACK_CAMERA ? kIdSrcBack
+                                                                                    : kIdSrcScreen));
+                }
+                g_LastMirrorRadio = applied;
             }
             // Same correction for quality. The encoder falls back when a profile
             // does not fit, and the radio would otherwise keep asserting the one
             // that was asked for - the exact disagreement the tablet reports its
             // applied profile to prevent.
-            if (mirror) {
-                const int applied = s.appliedProfile.load();
-                if (applied != g_LastQualityRadio) {
+            if (applied != MIRROR_MODE_FORWARD) {
+                const int appliedProfile = s.appliedProfile.load();
+                if (appliedProfile != g_LastQualityRadio) {
                     CheckRadioButton(hwnd, kIdMq60, kIdMqMax,
-                                      applied == 1 ? kIdMqSharp
-                                      : (applied == 2 ? kIdMqMax : kIdMq60));
-                    s.mirrorProfile.store(applied);
-                    g_LastQualityRadio = applied;
+                                      appliedProfile == MIRROR_PROFILE_SHARP ? kIdMqSharp
+                                      : (appliedProfile == MIRROR_PROFILE_MAX ? kIdMqMax : kIdMq60));
+                    s.desiredProfile.store(appliedProfile);
+                    g_LastQualityRadio = appliedProfile;
                 }
             }
         }

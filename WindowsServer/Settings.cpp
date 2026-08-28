@@ -85,6 +85,8 @@ void SaveLocked() {
         << "mode=" << Status().mode.load() << "\n"
         << "displayTarget=" << Status().displayTarget.load() << "\n"
         << "transport=" << Status().transportPolicy.load() << "\n"
+        << "mirrorMode=" << Status().desiredMode.load() << "\n"
+        << "mirrorProfile=" << Status().desiredProfile.load() << "\n"
         << "pairingToken=" << EncodeToken(g_PairingToken) << "\n";
 }
 
@@ -114,8 +116,8 @@ void Load() {
                 else if (key == "displayTarget") Status().displayTarget.store(ClampInt(n, 0, 2));
                 // 0 Auto, 1 USB only, 2 Wi-Fi only. ConnectionManager enforces it.
                 else if (key == "transport") Status().transportPolicy.store(ClampInt(n, 0, 2));
-                else if (key == "mirrorSource") Status().mirrorSource.store(ClampInt(n, 0, 2));
-                else if (key == "mirrorProfile") Status().mirrorProfile.store(ClampInt(n, 0, 2));
+                else if (key == "mirrorMode") Status().desiredMode.store(ClampInt(n, 0, 3));
+                else if (key == "mirrorProfile") Status().desiredProfile.store(ClampInt(n, 0, 2));
             } catch (...) {
                 // Hand-edited values leave the compiled-in default intact.
             }

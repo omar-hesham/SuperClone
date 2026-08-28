@@ -40,8 +40,9 @@ bool ReverseVideoReceiver::Initialize(
 bool ReverseVideoReceiver::CreateDecoder() {
     MFT_REGISTER_TYPE_INFO input{ MFMediaType_Video, MFVideoFormat_H264 };
     // Prefer the HARDWARE H.264 decoder. In Tablet->PC mirror mode the forward
-    // Quick Sync ENCODER is paused (Main gates forward encode on mirrorState==0),
-    // so the hardware decoder is idle and runs unconstrained - it easily sustains
+    // Quick Sync ENCODER is paused (Main gates forward encode on
+    // appliedMode == MIRROR_MODE_FORWARD), so the hardware decoder is idle and
+    // runs unconstrained - it easily sustains
     // the 60 fps reverse stream, whereas the software MFT decodes at ~20 fps on
     // this Gen9 host. We enumerate hardware (sync+async) first and keep the
     // software MFT as an explicit fallback if no hardware decoder initializes.

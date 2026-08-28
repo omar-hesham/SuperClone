@@ -9,6 +9,7 @@
 #include "CompositionPin.h"
 #include "Encoder.h"
 #include "Protocol.h"
+#include "MirrorState.h"
 #include "ProtocolGate.h"
 #include "ReverseVideoSink.h"
 #include "InputInjector.h"
@@ -419,6 +420,12 @@ int main(int argc, char* argv[]) {
     }
 
     ConnectionManager connectionMgr;
+    // Which revisions have been answered, and which is outstanding - see
+    // MirrorState.h. Declared before connectionMgr.Start() below because the
+    // mirror-status callback given to it closes over this by reference; it
+    // must already exist at the point that lambda is constructed, not merely
+    // before the main loop that later reads it.
+    MirrorTracker mirrorTracker;
     ProtocolGate reverseGate;
     ReverseVideoSink reverseSink;
     const std::wstring forbiddenReverseMonitor =
@@ -519,41 +526,35 @@ int main(int argc, char* argv[]) {
             [&reverseSink](uint8_t reason, const std::string& detail) {
                 reverseSink.OnControl(reason, detail);
             },
-            [&reverseSink](const ProtocolSession::MirrorStatus& st) {
-                // The tablet is the authority on whether it is capturing. Its
-                // answer ends any pending request and becomes the applied state;
-                // the desired value follows it so the window stops disagreeing.
-                const int applied = st.state ? 1 : 0;
-                Status().mirrorState.store(applied);
-                Status().mirrorDesired.store(applied);
+            [&reverseSink, &mirrorTracker](const MirrorStatus& st) {
+                switch (JudgeStatus(mirrorTracker, st)) {
+                case StatusVerdict::Drop:
+                    return;
+                case StatusVerdict::ResetTimer:
+                    // Progress on the outstanding request. The tablet repeats
+                    // this while it works, so the timeout means silence rather
+                    // than slowness and a consent dialog can stay open.
+                    Status().SetText(&Status().note, "Waiting for the tablet...");
+                    return;
+                case StatusVerdict::ApplyTerminal:
+                    break;
+                }
+                if (!st.unsolicited) {
+                    mirrorTracker.highestTerminalRevision = st.revision;
+                    mirrorTracker.hasPending = false;
+                }
                 Status().mirrorPending.store(false);
-                if (applied) {
-                    // What it is really encoding, which is not always what was
-                    // asked - the profile falls back when it does not fit.
-                    Status().appliedSource.store(st.source);
-                    Status().appliedProfile.store(st.profile);
-                    Status().appliedWidth.store(st.width);
-                    Status().appliedHeight.store(st.height);
-                    Status().appliedFps.store(st.fps);
-                    Status().appliedRotation.store(st.quarterTurns * 90u);
-                    // The screen needs no turn; a camera does, and the renderer
-                    // applies it to the window and the virtual camera at once.
-                    reverseSink.SetRotation(st.quarterTurns);
-                } else {
-                    reverseSink.SetRotation(0);
-                }
-                const char* srcName = st.source == MIRROR_SRC_CAMERA_FRONT ? "front camera"
-                                    : st.source == MIRROR_SRC_CAMERA_BACK  ? "back camera"
-                                                                           : "screen";
-                Status().SetText(&Status().note,
-                                 st.state ? std::string("Tablet ") + srcName + " to PC"
-                                          : std::string("Mirror stopped"));
-                std::cout << "[mirror] status " << (st.state ? "capturing" : "stopped");
-                if (st.state) {
-                    std::cout << " source=" << srcName << " profile=" << int(st.profile)
-                              << " " << st.width << "x" << st.height << "@" << int(st.fps);
-                }
-                std::cout << std::endl;
+                Status().appliedMode.store(st.mode);
+                Status().appliedProfile.store(st.profile);
+                Status().appliedWidth.store(st.width);
+                Status().appliedHeight.store(st.height);
+                Status().appliedFps.store(st.fps);
+                Status().appliedRotation.store(st.quarterTurns * 90u);
+                Status().appliedResult.store(st.result);
+                Status().appliedReason.store(st.reason);
+                Status().desiredMode.store(st.mode);
+                Status().desiredProfile.store(st.profile);
+                reverseSink.SetRotation(st.quarterTurns);
             },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
@@ -770,11 +771,13 @@ int main(int argc, char* argv[]) {
             // Losing the session invalidates "capturing" no matter what the last
             // status byte said. The tablet cannot tell us it stopped over a link
             // that is gone, and forward encoding is gated on this value - so
-            // believing a stale 1 left the drawing display frozen with no
-            // mirror to show for it.
-            if (!reverseConnected && Status().mirrorState.exchange(0) == 1) {
-                Status().mirrorDesired.store(0);
+            // believing a stale applied mode left the drawing display frozen
+            // with no mirror to show for it.
+            if (!reverseConnected &&
+                Status().appliedMode.exchange(MIRROR_MODE_FORWARD) != MIRROR_MODE_FORWARD) {
+                Status().desiredMode.store(MIRROR_MODE_FORWARD);
                 Status().mirrorPending.store(false);
+                mirrorTracker.hasPending = false;
                 Status().SetText(&Status().note, "Mirror ended - tablet disconnected");
                 std::cout << "[mirror] session lost while capturing - forward resumes"
                           << std::endl;
@@ -785,11 +788,12 @@ int main(int argc, char* argv[]) {
         if (Status().mirrorPending.load()
             && std::chrono::steady_clock::now() > mirrorRequestDeadline) {
             Status().mirrorPending.store(false);
-            Status().mirrorDesired.store(Status().mirrorState.load());
+            mirrorTracker.hasPending = false;
+            Status().desiredMode.store(Status().appliedMode.load());
+            Status().desiredProfile.store(Status().appliedProfile.load());
             Status().SetText(&Status().note, "The tablet did not answer - mirror unchanged");
-            std::cerr << "[mirror] request timed out - rolled back to "
-                      << (Status().mirrorState.load() ? "capturing" : "stopped")
-                      << std::endl;
+            std::cerr << "[mirror] request timed out - rolled back to mode="
+                      << Status().appliedMode.load() << std::endl;
         }
 
         // K1b: lazily bring up the live control channel with the mirror. The
@@ -843,48 +847,27 @@ int main(int argc, char* argv[]) {
                               : appliedTransportPolicy == 2 ? "Wi-Fi only" : "auto")
                           << std::endl;
             }
-            // A source or quality click on a running mirror is a reconfigure,
-            // not a restart: the tablet keeps its consent and the PC keeps the
-            // session. Clicking one used to tear the mirror down.
-            if (Status().mirrorConfigRequest.exchange(false)
-                && Status().mirrorState.load() == 1
-                && Status().directionRequest.load() < 0) {
-                const uint8_t src = uint8_t(Status().mirrorSource.load());
-                const uint8_t prof = uint8_t(Status().mirrorProfile.load());
-                if (connectionMgr.SendMirrorRequest(MIRROR_RECONFIGURE, src, prof)) {
+            if (Status().modeRequest.load() >= 0) {
+                const int wantMode = Status().modeRequest.exchange(-1);
+                const unsigned rev = Status().desiredRevision.fetch_add(1) + 1;
+                MirrorRequest req{};
+                req.revision = rev;
+                req.mode = uint8_t(wantMode);
+                req.profile = uint8_t(Status().desiredProfile.load());
+                if (connectionMgr.SendMirrorRequest(req)) {
+                    Status().desiredMode.store(wantMode);
                     Status().mirrorPending.store(true);
+                    mirrorTracker.hasPending = true;
+                    mirrorTracker.pendingRevision = rev;
                     mirrorRequestDeadline = std::chrono::steady_clock::now()
                                           + std::chrono::seconds(8);
-                    std::cout << "[mirror] reconfigure source=" << int(src)
-                              << " profile=" << int(prof) << std::endl;
+                    std::cout << "[mirror] #" << rev << " mode=" << wantMode
+                              << " profile=" << int(req.profile) << std::endl;
                 } else {
-                    Status().SetText(&Status().note,
-                                     "Could not reach the tablet - settings unchanged");
-                }
-            }
-            if (Status().directionRequest.load() >= 0) {
-                const int want = Status().directionRequest.exchange(-1);
-                const unsigned id = Status().mirrorRequestId.fetch_add(1) + 1;
-                const uint8_t src = uint8_t(Status().mirrorSource.load());
-                const uint8_t prof = uint8_t(Status().mirrorProfile.load());
-                if (connectionMgr.SendMirrorRequest(
-                        want ? MIRROR_START : MIRROR_STOP, src, prof)) {
-                    Status().mirrorDesired.store(want);
-                    Status().mirrorPending.store(true);
-                    mirrorRequestDeadline = std::chrono::steady_clock::now()
-                                          + std::chrono::seconds(8);
-                    std::cout << "[mirror] request #" << id
-                              << " " << (want ? "start" : "stop") << std::endl;
-                } else {
-                    // The request never reached the tablet. Say so instead of
-                    // leaving the window showing a choice that did not happen.
                     Status().mirrorPending.store(false);
-                    Status().mirrorDesired.store(Status().mirrorState.load());
+                    mirrorTracker.hasPending = false;
                     Status().SetText(&Status().note,
-                                     "Could not reach the tablet - mirror unchanged");
-                    std::cerr << "[mirror] request #" << id << " "
-                              << (want ? "start" : "stop")
-                              << " could not be sent" << std::endl;
+                                     "Could not reach the tablet - nothing changed");
                 }
             }
             switch (Status().quality.load()) {
@@ -1151,14 +1134,15 @@ int main(int argc, char* argv[]) {
                         now - waitStarted).count());
                 }
                 if (pendingDirty || keepalive) {
-                    // "Tablet -> PC" pure mirror mode: while the tablet mirrors its
-                    // own screen back (mirrorState==1) we must NOT keep pushing the
-                    // PC's forward video. Doing so feeds the PC image back into the
-                    // mirror (a confusing near-loop) and saturates the adb tunnel the
-                    // control agent launches over, dropping the forward session. Pause
-                    // only the per-frame encode+send; the session, heartbeat and
-                    // MSG_MIRROR_STATUS keep flowing, so resuming is instant.
-                    if (Status().mirrorState.load() == 0) {
+                    // "Tablet -> PC" reverse mode: while the tablet mirrors its own
+                    // screen or a camera back (appliedMode != Forward) we must NOT
+                    // keep pushing the PC's forward video. Doing so feeds the PC
+                    // image back into the mirror (a confusing near-loop) and
+                    // saturates the adb tunnel the control agent launches over,
+                    // dropping the forward session. Pause only the per-frame
+                    // encode+send; the session, heartbeat and MSG_MIRROR_STATUS
+                    // keep flowing, so resuming is instant.
+                    if (Status().appliedMode.load() == MIRROR_MODE_FORWARD) {
                     bool force = connectionMgr.ConsumeKeyframeRequest();
                     std::vector<uint8_t> encoded;
                     bool isKeyframe = false;
@@ -1214,7 +1198,7 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
-                }  // end forward-video gate (mirrorState==0)
+                }  // end forward-video gate (appliedMode == Forward)
                 }
             }
 

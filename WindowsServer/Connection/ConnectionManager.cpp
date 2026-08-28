@@ -248,7 +248,7 @@ void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
         [this](uint8_t reason, const std::string& detail) {
             if (m_OnReverseControl) m_OnReverseControl(reason, detail);
         },
-        [this](const ProtocolSession::MirrorStatus& st) {
+        [this](const MirrorStatus& st) {
             if (m_OnMirrorStatus) m_OnMirrorStatus(st);
         },
         [this](std::shared_ptr<ProtocolSession> s, const std::string& reason) { OnSessionClosed(std::move(s), reason); });
@@ -353,14 +353,14 @@ bool ConnectionManager::SendReverseControl(uint8_t cmd, const std::string& detai
     return active->SendReverseControl(cmd, detail);
 }
 
-bool ConnectionManager::SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile) {
+bool ConnectionManager::SendMirrorRequest(const MirrorRequest& request) {
     std::shared_ptr<ProtocolSession> active;
     {
         std::lock_guard<std::mutex> lock(m_SessionMutex);
         active = FindRoleLocked(SessionRole::Forward);
     }
     if (!active || !active->IsAlive()) return false;
-    return active->SendMirrorRequest(action, source, profile);
+    return active->SendMirrorRequest(request);
 }
 
 ConnectionManager::Admission ConnectionManager::AdmitLocked(

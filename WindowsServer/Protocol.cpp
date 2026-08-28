@@ -301,9 +301,10 @@ bool ProtocolSession::SendReverseControl(uint8_t cmd, const std::string& detail)
     return SendFrameLocked(MSG_REV_CONTROL, 0, payload.data(), payload.size());
 }
 
-bool ProtocolSession::SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile) {
+bool ProtocolSession::SendMirrorRequest(const MirrorRequest& request) {
     if (m_Closed.load() || m_Role != SessionRole::Forward) return false;
-    const uint8_t payload[3] = { action, source, profile };
+    uint8_t payload[MIRROR_REQUEST_SIZE];
+    EncodeMirrorRequest(request, payload);
     std::lock_guard<std::mutex> lock(m_SendMutex);
     return SendFrameLocked(MSG_MIRROR_REQUEST, 0, payload, sizeof(payload));
 }
