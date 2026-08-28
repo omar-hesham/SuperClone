@@ -157,7 +157,18 @@ public:
     using ReverseVideoCallback = std::function<void(uint8_t flags, uint32_t seq,
                                                      const uint8_t* data, size_t len)>;
     using ReverseControlCallback = std::function<void(uint8_t reason, const std::string& detail)>;
-    using MirrorStatusCallback = std::function<void(uint8_t state)>;
+    // What the tablet says it is actually delivering. Reporting the request
+    // back to the user instead of this is how the dashboard came to claim a
+    // resolution the tablet had never encoded.
+    struct MirrorStatus {
+        uint8_t  state = 0;
+        uint8_t  source = MIRROR_SRC_SCREEN;
+        uint8_t  profile = MIRROR_PROFILE_SMOOTH;
+        uint16_t width = 0;
+        uint16_t height = 0;
+        uint8_t  fps = 0;
+    };
+    using MirrorStatusCallback = std::function<void(const MirrorStatus&)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 
     ProtocolSession(SOCKET socket, TransportKind kind);
@@ -174,7 +185,7 @@ public:
                 MirrorStatusCallback onMirrorStatus, ClosedCallback onClosed);
     bool SendVideo(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
-    bool SendMirrorRequest(uint8_t start);
+    bool SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile);
     void SendReject(uint8_t reason);
     void Close(const std::string& reason);
 

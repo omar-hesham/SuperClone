@@ -114,6 +114,8 @@ void Load() {
                 else if (key == "displayTarget") Status().displayTarget.store(ClampInt(n, 0, 2));
                 // 0 Auto, 1 USB only, 2 Wi-Fi only. ConnectionManager enforces it.
                 else if (key == "transport") Status().transportPolicy.store(ClampInt(n, 0, 2));
+                else if (key == "mirrorSource") Status().mirrorSource.store(ClampInt(n, 0, 2));
+                else if (key == "mirrorProfile") Status().mirrorProfile.store(ClampInt(n, 0, 2));
             } catch (...) {
                 // Hand-edited values leave the compiled-in default intact.
             }

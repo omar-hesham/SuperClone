@@ -225,9 +225,9 @@ bool ProtocolSession::SendReverseControl(uint8_t cmd, const std::string& detail)
     return SendFrameLocked(MSG_REV_CONTROL, 0, payload.data(), payload.size());
 }
 
-bool ProtocolSession::SendMirrorRequest(uint8_t start) {
+bool ProtocolSession::SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile) {
     if (m_Closed.load() || m_Role != SessionRole::Forward) return false;
-    uint8_t payload[1] = { start ? uint8_t(1) : uint8_t(0) };
+    const uint8_t payload[3] = { action, source, profile };
     std::lock_guard<std::mutex> lock(m_SendMutex);
     return SendFrameLocked(MSG_MIRROR_REQUEST, 0, payload, sizeof(payload));
 }
@@ -399,7 +399,22 @@ void ProtocolSession::ReaderLoop() {
                 closeReason = "malformed mirror status";
                 goto done;
             }
-            if (m_OnMirrorStatus) m_OnMirrorStatus(payload[0]);
+            if (m_OnMirrorStatus) {
+                // Older tablets send one byte. Anything longer reports what the
+                // tablet actually applied, which is what the dashboard shows.
+                MirrorStatus st;
+                st.state = payload[0];
+                if (payload.size() >= 3) {
+                    st.source = payload[1];
+                    st.profile = payload[2];
+                }
+                if (payload.size() >= 8) {
+                    st.width = uint16_t((payload[3] << 8) | payload[4]);
+                    st.height = uint16_t((payload[5] << 8) | payload[6]);
+                    st.fps = payload[7];
+                }
+                m_OnMirrorStatus(st);
+            }
             break;
         case MSG_DISCONNECT:
             closeReason = "client requested disconnect";

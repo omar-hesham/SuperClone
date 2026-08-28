@@ -51,6 +51,25 @@ struct StatusBoard {
     std::atomic<unsigned> mirrorRequestId{ 0 };
     std::atomic<int>  directionRequest{ -1 };
 
+    // What the tablet should capture and how. mirrorSource picks the screen or
+    // one of the cameras - the tablet as a webcam is the same pipeline with a
+    // different source. mirrorProfile is the quality; see MIRROR_PROFILE_*.
+    //
+    // The applied* values are what the tablet reported back, which is not
+    // always what was asked: the encoder falls back when a profile does not
+    // fit, and showing the request instead of the result is how the dashboard
+    // came to display a resolution that was never encoded.
+    std::atomic<int>  mirrorSource{ 0 };
+    std::atomic<int>  mirrorProfile{ 0 };
+    std::atomic<int>  appliedSource{ 0 };
+    std::atomic<int>  appliedProfile{ 0 };
+    std::atomic<unsigned> appliedWidth{ 0 };
+    std::atomic<unsigned> appliedHeight{ 0 };
+    std::atomic<unsigned> appliedFps{ 0 };
+    // Set when a click changed source/profile on a running mirror, so the loop
+    // sends a reconfigure rather than a start.
+    std::atomic<bool> mirrorConfigRequest{ false };
+
     // Settings the user can change while it runs. Applying them means rebuilding
     // the encoder, so the pipeline waits for applyRequested rather than reacting
     // to every click, and reuses the same teardown path the hot-plug watchdog

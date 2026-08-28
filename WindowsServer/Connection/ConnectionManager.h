@@ -58,7 +58,7 @@ public:
     void SetTransportPolicy(int policy);
     bool SendVideoFrame(const uint8_t* data, size_t len, uint8_t flags);
     bool SendReverseControl(uint8_t cmd, const std::string& detail);
-    bool SendMirrorRequest(uint8_t start);
+    bool SendMirrorRequest(uint8_t action, uint8_t source, uint8_t profile);
 
 private:
     struct RoleSlots {

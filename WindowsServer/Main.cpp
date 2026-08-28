@@ -512,18 +512,35 @@ int main(int argc, char* argv[]) {
             [&reverseSink](uint8_t reason, const std::string& detail) {
                 reverseSink.OnControl(reason, detail);
             },
-            [](uint8_t state) {
+            [](const ProtocolSession::MirrorStatus& st) {
                 // The tablet is the authority on whether it is capturing. Its
                 // answer ends any pending request and becomes the applied state;
                 // the desired value follows it so the window stops disagreeing.
-                const int applied = state ? 1 : 0;
+                const int applied = st.state ? 1 : 0;
                 Status().mirrorState.store(applied);
                 Status().mirrorDesired.store(applied);
                 Status().mirrorPending.store(false);
+                if (applied) {
+                    // What it is really encoding, which is not always what was
+                    // asked - the profile falls back when it does not fit.
+                    Status().appliedSource.store(st.source);
+                    Status().appliedProfile.store(st.profile);
+                    Status().appliedWidth.store(st.width);
+                    Status().appliedHeight.store(st.height);
+                    Status().appliedFps.store(st.fps);
+                }
+                const char* srcName = st.source == MIRROR_SRC_CAMERA_FRONT ? "front camera"
+                                    : st.source == MIRROR_SRC_CAMERA_BACK  ? "back camera"
+                                                                           : "screen";
                 Status().SetText(&Status().note,
-                                 state ? "Tablet mirroring to PC" : "Mirror stopped");
-                std::cout << "[mirror] status " << (state ? "capturing" : "stopped")
-                          << std::endl;
+                                 st.state ? std::string("Tablet ") + srcName + " to PC"
+                                          : std::string("Mirror stopped"));
+                std::cout << "[mirror] status " << (st.state ? "capturing" : "stopped");
+                if (st.state) {
+                    std::cout << " source=" << srcName << " profile=" << int(st.profile)
+                              << " " << st.width << "x" << st.height << "@" << int(st.fps);
+                }
+                std::cout << std::endl;
             },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
@@ -813,10 +830,32 @@ int main(int argc, char* argv[]) {
                               : appliedTransportPolicy == 2 ? "Wi-Fi only" : "auto")
                           << std::endl;
             }
+            // A source or quality click on a running mirror is a reconfigure,
+            // not a restart: the tablet keeps its consent and the PC keeps the
+            // session. Clicking one used to tear the mirror down.
+            if (Status().mirrorConfigRequest.exchange(false)
+                && Status().mirrorState.load() == 1
+                && Status().directionRequest.load() < 0) {
+                const uint8_t src = uint8_t(Status().mirrorSource.load());
+                const uint8_t prof = uint8_t(Status().mirrorProfile.load());
+                if (connectionMgr.SendMirrorRequest(MIRROR_RECONFIGURE, src, prof)) {
+                    Status().mirrorPending.store(true);
+                    mirrorRequestDeadline = std::chrono::steady_clock::now()
+                                          + std::chrono::seconds(8);
+                    std::cout << "[mirror] reconfigure source=" << int(src)
+                              << " profile=" << int(prof) << std::endl;
+                } else {
+                    Status().SetText(&Status().note,
+                                     "Could not reach the tablet - settings unchanged");
+                }
+            }
             if (Status().directionRequest.load() >= 0) {
                 const int want = Status().directionRequest.exchange(-1);
                 const unsigned id = Status().mirrorRequestId.fetch_add(1) + 1;
-                if (connectionMgr.SendMirrorRequest(uint8_t(want))) {
+                const uint8_t src = uint8_t(Status().mirrorSource.load());
+                const uint8_t prof = uint8_t(Status().mirrorProfile.load());
+                if (connectionMgr.SendMirrorRequest(
+                        want ? MIRROR_START : MIRROR_STOP, src, prof)) {
                     Status().mirrorDesired.store(want);
                     Status().mirrorPending.store(true);
                     mirrorRequestDeadline = std::chrono::steady_clock::now()
