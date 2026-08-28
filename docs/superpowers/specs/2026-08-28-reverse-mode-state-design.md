@@ -360,8 +360,8 @@ video processor it already runs for every frame. Doing it there corrects the
 window and the virtual camera together.
 
 ```
-back:  (sensorOrientation - deviceOrientation + 360) % 360
-front: (sensorOrientation + deviceOrientation) % 360
+back:  (sensorOrientation + deviceOrientation) % 360
+front: (360 - (sensorOrientation + deviceOrientation) % 360) % 360
 ```
 
 **`deviceOrientation` in those formulas is the `Display.getRotation()`
