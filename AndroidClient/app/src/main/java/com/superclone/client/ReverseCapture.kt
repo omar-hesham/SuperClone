@@ -68,15 +68,63 @@ class ReverseCapture(
         requestIdrPending.set(true)
     }
 
+    /** The profile and source actually running, for the status the PC believes. */
+    @Volatile var appliedProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH; private set
+    @Volatile var appliedWidth: Int = 0; private set
+    @Volatile var appliedHeight: Int = 0; private set
+    @Volatile var appliedFps: Int = 0; private set
+
+    /**
+     * Switches profile without tearing the mirror down first.
+     *
+     * The obvious order - stop, then start with the new settings - leaves
+     * nothing running if the new configuration fails to build, and the service
+     * still believes it is capturing. So: prove the new profile can be chosen
+     * before touching what is on air, and if the rebuild fails anyway, come back
+     * to the profile that was working.
+     *
+     * Returns true when the requested profile is live.
+     */
+    fun reconfigure(mirrorProfile: Int): Boolean {
+        if (!running.get()) return false
+        if (mirrorProfile == appliedProfile) return true
+        val previous = appliedProfile
+        if (chooseEncoder(mirrorProfile) == null) {
+            Log.w(tag, "Profile $mirrorProfile unsupported - staying on $previous")
+            return false
+        }
+        stopEncoderOnly()
+        if (startEncoder(mirrorProfile, keepSession = true)) return true
+        Log.w(tag, "Profile $mirrorProfile failed to start - rolling back to $previous")
+        if (startEncoder(previous, keepSession = true)) return false
+        // Neither works: the encoder is gone and there is nothing to fall back
+        // to, so end the session rather than report a mirror that is not running.
+        stop(Protocol.REV_STOP_CAPTURE_ERROR, "Encoder could not be rebuilt")
+        return false
+    }
+
     /** Returns true only after encoder, callback, and VirtualDisplay are live. */
-    fun start(): Boolean {
+    fun start(mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH): Boolean {
         if (!running.compareAndSet(false, true)) return false
         stopRequested.set(false)
-        val choice = chooseEncoder() ?: return failStart("No AVC surface encoder supports 30/60 fps")
+        return startEncoder(mirrorProfile)
+    }
+
+    // `keepSession` is set while reconfiguring: a profile that fails to build
+    // must not take the user's consent and the network session down with it,
+    // because the caller is about to try the profile that was working.
+    private fun startEncoder(mirrorProfile: Int, keepSession: Boolean = false): Boolean {
+        stopRequested.set(false)
+        val choice = chooseEncoder(mirrorProfile)
+            ?: return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
+        appliedProfile = mirrorProfile
+        appliedWidth = choice.width
+        appliedHeight = choice.height
+        appliedFps = choice.fps
         val codec = try {
             MediaCodec.createByCodecName(choice.name)
         } catch (e: Exception) {
-            return failStart("Cannot create ${choice.name}: ${e.message}")
+            return failStart("Cannot create ${choice.name}: ${e.message}", keepSession)
         }
 
         try {
@@ -135,7 +183,7 @@ class ReverseCapture(
             try { codec.stop() } catch (_: Exception) {}
             try { codec.release() } catch (_: Exception) {}
             encoder = null
-            return failStart("Encoder/VirtualDisplay start failed: ${e.message}")
+            return failStart("Encoder/VirtualDisplay start failed: ${e.message}", keepSession)
         }
     }
 
@@ -173,15 +221,46 @@ class ReverseCapture(
         callbackHandler.post { onStopped(detail) }
     }
 
-    private fun failStart(detail: String): Boolean {
-        running.set(false)
+    /**
+     * Tears down encoder, surface and VirtualDisplay only.
+     *
+     * Deliberately leaves the MediaProjection consent and the network session
+     * alone: a profile change must not cost the user a second Allow dialog, and
+     * the PC should not see the mirror disconnect and reconnect for what is
+     * meant to be a settings change.
+     */
+    private fun stopEncoderOnly() {
+        stopRequested.set(true)
+        try { drainThread?.join(750) } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        drainThread = null
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
+        encoder = null
+        try { inputSurface?.release() } catch (_: Exception) {}
+        inputSurface = null
+        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        synchronized(csdLock) { cachedCsd = ByteArray(0) }
+    }
+
+    private fun failStart(detail: String, keepSession: Boolean = false): Boolean {
         stopRequested.set(true)
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
         try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
-        try { projection.stop() } catch (_: Exception) {}
+        // During a reconfigure the caller still has a profile to fall back to,
+        // so the consent and the session have to survive this failure. Ending
+        // the projection here would make a rejected profile cost the user a
+        // fresh Allow dialog.
+        if (!keepSession) {
+            running.set(false)
+            try { projection.stop() } catch (_: Exception) {}
+        }
         Log.e(tag, detail)
         return false
     }
@@ -298,17 +377,32 @@ class ReverseCapture(
         }
     }
 
-    private fun chooseEncoder(): EncoderChoice? {
-        val sizes = arrayOf(
-            2456 to 1600,   // native, 1:1, sharpest
-            1920 to 1200,   // Full HD+ (tablet aspect)
-            1920 to 1080,
-            1280 to 800,
-            1280 to 720,
-            1152 to 720,
-            1024 to 640,
-            960 to 600,
-        )
+    /**
+     * Picks an encoder configuration for one of the three mirror profiles.
+     *
+     * This used to ignore the profile entirely: it walked one list of sizes from
+     * largest down and returned the first that worked at 60 or 30 fps. On this
+     * tablet the two largest are unsupported and 1920x1080 passes at 30, so it
+     * returned 1920x1080@30 every single time - 1280x800@60 sat below it in the
+     * list and was never reached. The dashboard offered three choices and the
+     * encoder honoured none of them.
+     *
+     * Each profile now brings its own candidates, largest first, so a fallback
+     * still lands somewhere sensible when the preferred size is unsupported.
+     */
+    private fun chooseEncoder(mirrorProfile: Int): EncoderChoice? {
+        // 1280x800 is this panel's aspect and, at 60, the only rate the software
+        // encoder genuinely sustains. 1920x1080@60 is rejected outright by
+        // areSizeAndRateSupported, which is why MAX asks for what is achievable
+        // instead of naming a number it cannot hold.
+        val sizes = when (mirrorProfile) {
+            Protocol.MIRROR_PROFILE_SMOOTH -> arrayOf(
+                1280 to 800, 1280 to 720, 1152 to 720, 1024 to 640, 960 to 600,
+            )
+            else -> arrayOf(
+                1920 to 1200, 1920 to 1080, 1600 to 1000, 1280 to 800, 1280 to 720,
+            )
+        }
         val levelLimits = arrayOf(
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1620, 40500),
             AvcLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel31, 3600, 108000),
@@ -330,14 +424,36 @@ class ReverseCapture(
             val caps = try { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) } catch (_: Exception) { continue }
             if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
             val video = caps.videoCapabilities
-            // Prefer 60 fps, fall back to 30 if the codec can't sustain it at this size.
-            val candidateRates = doubleArrayOf(60.0, 30.0)
             for ((candidateWidth, candidateHeight) in sizes) {
                 val width = candidateWidth / video.widthAlignment * video.widthAlignment
                 val height = candidateHeight / video.heightAlignment * video.heightAlignment
-                val fps = candidateRates.firstOrNull { rate ->
-                    video.areSizeAndRateSupported(width, height, rate)
-                }?.toInt() ?: continue
+                val fps = when (mirrorProfile) {
+                    // Smooth exists to be 60. Anything slower defeats the point,
+                    // so fall to the next (smaller) candidate size instead of
+                    // quietly delivering this one at half the rate.
+                    Protocol.MIRROR_PROFILE_SMOOTH ->
+                        if (video.areSizeAndRateSupported(width, height, 60.0)) 60 else continue
+
+                    // Steady and readable. 30 is the rate this encoder holds at
+                    // full height without the cadence wandering.
+                    Protocol.MIRROR_PROFILE_SHARP ->
+                        if (video.areSizeAndRateSupported(width, height, 30.0)) 30 else continue
+
+                    // Ask the codec what it can actually do at this size rather
+                    // than naming a rate. It answers somewhere near 36-52 here,
+                    // and the tablet reports the result so nothing has to
+                    // promise a number it cannot hold.
+                    else -> {
+                        val achievable = try {
+                            video.getAchievableFrameRatesFor(width, height)?.upper?.toInt()
+                        } catch (_: Exception) { null }
+                        val supported = try {
+                            video.getSupportedFrameRatesFor(width, height)?.upper?.toInt()
+                        } catch (_: Exception) { null }
+                        val best = achievable ?: supported ?: continue
+                        if (best < 24) continue else minOf(best, 60)
+                    }
+                }
                 val mbFrame = ((width + 15) / 16) * ((height + 15) / 16)
                 val mbSecond = mbFrame * fps
                 val supported = caps.profileLevels.toList()

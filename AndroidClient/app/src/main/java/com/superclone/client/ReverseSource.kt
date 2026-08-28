@@ -1,0 +1,257 @@
+package com.superclone.client
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.projection.MediaProjection
+import android.os.Handler
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import android.view.SurfaceHolder
+import androidx.core.content.ContextCompat
+import kotlin.math.absoluteValue
+
+/**
+ * A capture SOURCE feeds a single encoder input surface. Screen and camera are
+ * interchangeable behind this interface so the reverse pipeline can switch
+ * without reconfiguring the MediaCodec.
+ */
+interface ReverseSource {
+    /** Returns true only once frames are actually flowing to [surface]. */
+    fun start(surface: Surface, width: Int, height: Int): Boolean
+
+    /** Releases everything. Safe to call more than once. */
+    fun stop()
+
+    /** Short name for logs, e.g. "screen", "camera-front". */
+    val label: String
+}
+
+/**
+ * Wraps the MediaProjection -> VirtualDisplay path that ReverseCapture used to
+ * own directly. Keeping it behind ReverseSource lets the camera drive the same
+ * encoder surface without touching the drain loop.
+ */
+class ScreenSource(
+    private val projection: MediaProjection,
+    private val densityDpi: Int,
+    private val callbackHandler: Handler,
+) : ReverseSource {
+    override val label: String = "screen"
+
+    private val tag = "SuperClone_${label.capitalizeFirst()}"
+    private var virtualDisplay: VirtualDisplay? = null
+
+    override fun start(surface: Surface, width: Int, height: Int): Boolean {
+        virtualDisplay = projection.createVirtualDisplay(
+            "SuperClone-Reverse",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            surface,
+            null,
+            callbackHandler,
+        ) ?: run {
+            Log.e(tag, "createVirtualDisplay returned null")
+            return false
+        }
+        Log.i(tag, "Started virtual display ${width}x$height")
+        return true
+    }
+
+    override fun stop() {
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+    }
+}
+
+/**
+ * Camera2 preview driving the shared encoder surface. start() blocks on the
+ * capture session being configured so callers can rely on a true result.
+ */
+class CameraSource(
+    private val context: Context,
+    private val facing: Int,
+    private val callbackHandler: Handler,
+) : ReverseSource {
+    override val label: String =
+        if (facing == CameraCharacteristics.LENS_FACING_FRONT) "camera-front" else "camera-back"
+
+    private val tag = "SuperClone_${label.split("-").joinToString("") { it.capitalizeFirst() }}"
+
+    @Volatile private var cameraDevice: CameraDevice? = null
+    @Volatile private var captureSession: CameraCaptureSession? = null
+
+    override fun start(surface: Surface, width: Int, height: Int): Boolean {
+        // The activity owns the permission prompt; we only report the failure so
+        // reverse mode degrades instead of crashing on a missing grant.
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.e(tag, "CAMERA permission missing - cannot start")
+            return false
+        }
+
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraId = try {
+            manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == facing
+            }
+        } catch (e: CameraAccessException) {
+            Log.e(tag, "Cannot enumerate cameras: ${e.message}")
+            return false
+        }
+
+        if (cameraId == null) {
+            Log.e(tag, "No camera with facing=$facing")
+            return false
+        }
+
+        val map = try {
+            manager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        } catch (e: CameraAccessException) {
+            Log.e(tag, "Cannot read characteristics for $cameraId: ${e.message}")
+            return false
+        }
+
+        if (map == null) {
+            Log.e(tag, "StreamConfigurationMap is null for $cameraId")
+            return false
+        }
+
+        val chosen = chooseSize(map, width, height)
+        Log.i(tag, "Requested ${width}x$height, using camera size ${chosen.width}x${chosen.height}")
+
+        val sessionLatch = java.util.concurrent.CountDownLatch(1)
+        var configured = false
+
+        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                try {
+                    val request = cameraDevice?.createCaptureRequest(
+                        CameraDevice.TEMPLATE_PREVIEW,
+                    )?.apply {
+                        addTarget(surface)
+                        // CONTROL_MODE_AUTO bundles the AE/AWB/AF modes so the
+                        // preview stays correctly exposed without manual tuning.
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    }?.build()
+
+                    if (request != null) {
+                        session.setRepeatingRequest(request, null, callbackHandler)
+                        captureSession = session
+                        configured = true
+                    } else {
+                        Log.e(tag, "Failed to build preview request")
+                        try { session.close() } catch (_: Exception) {}
+                    }
+                } catch (e: Exception) {
+                    Log.e(tag, "setRepeatingRequest failed: ${e.message}")
+                    try { session.close() } catch (_: Exception) {}
+                } finally {
+                    sessionLatch.countDown()
+                }
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                Log.e(tag, "Capture session configuration failed")
+                try { session.close() } catch (_: Exception) {}
+                sessionLatch.countDown()
+            }
+        }
+
+        val deviceCallback = object : CameraDevice.StateCallback() {
+            override fun onOpened(device: CameraDevice) {
+                cameraDevice = device
+                try {
+                    device.createCaptureSession(
+                        listOf(surface),
+                        sessionCallback,
+                        callbackHandler,
+                    )
+                } catch (e: Exception) {
+                    Log.e(tag, "createCaptureSession failed: ${e.message}")
+                    sessionLatch.countDown()
+                }
+            }
+
+            override fun onDisconnected(device: CameraDevice) {
+                try { device.close() } catch (_: Exception) {}
+                cameraDevice = null
+                sessionLatch.countDown()
+            }
+
+            override fun onError(device: CameraDevice, error: Int) {
+                Log.e(tag, "Camera device error $error")
+                try { device.close() } catch (_: Exception) {}
+                cameraDevice = null
+                sessionLatch.countDown()
+            }
+        }
+
+        try {
+            manager.openCamera(cameraId, deviceCallback, callbackHandler)
+        } catch (e: CameraAccessException) {
+            Log.e(tag, "openCamera failed: ${e.message}")
+            return false
+        } catch (e: SecurityException) {
+            Log.e(tag, "openCamera denied (security): ${e.message}")
+            return false
+        }
+
+        // Block until the session callback fires so a true return guarantees
+        // frames are already en route to the encoder surface.
+        try { sessionLatch.await() } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+
+        if (!configured) {
+            stop()
+            return false
+        }
+        Log.i(tag, "Started $cameraId preview -> encoder surface")
+        return true
+    }
+
+    override fun stop() {
+        // Close the session before the device: a live session holds a reference
+        // to the device, so releasing the device first would leak it.
+        try { captureSession?.close() } catch (_: Exception) {}
+        captureSession = null
+        try { cameraDevice?.close() } catch (_: Exception) {}
+        cameraDevice = null
+    }
+
+    /**
+     * Picks from the camera's SurfaceHolder-class output sizes. An exact
+     * width/height match is preferred; otherwise the nearest by total pixel
+     * count wins so we do not force an awkwardly different aspect on the encoder.
+     */
+    private fun chooseSize(map: StreamConfigurationMap, width: Int, height: Int): Size {
+        val sizes = map.getOutputSizes(SurfaceHolder::class.java)
+            ?: map.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+            ?: return Size(width, height)
+
+        sizes.firstOrNull { it.width == width && it.height == height }?.let { return it }
+
+        val requested = width.toLong() * height
+        return sizes.minByOrNull { (it.width.toLong() * it.height - requested).absoluteValue }
+            ?: sizes[0]
+    }
+}
+
+private fun String.capitalizeFirst(): String =
+    if (isNotEmpty()) this[0].uppercase() + substring(1) else this

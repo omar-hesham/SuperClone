@@ -27,8 +27,8 @@ enum MsgType : uint8_t {
     MSG_REV_VIDEO_FRAME = 0x11,
     MSG_SELECT_DISPLAY = 0x12,
     MSG_REV_CONTROL = 0x13,
-    MSG_MIRROR_REQUEST = 0x14, // PC -> tablet: payload[0] 1 start, 0 stop
-    MSG_MIRROR_STATUS  = 0x15, // tablet -> PC: payload[0] 1 capturing, 0 stopped
+    MSG_MIRROR_REQUEST = 0x14, // PC -> tablet: see MirrorRequest below
+    MSG_MIRROR_STATUS  = 0x15, // tablet -> PC: see MirrorStatus below
     MSG_INPUT_EVENT = 0x20,
     MSG_INPUT_BATCH = 0x21,
     MSG_PING        = 0x30,
@@ -45,6 +45,43 @@ extern uint8_t g_ServerCodec;
 constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS and contains an IDR
 constexpr uint8_t FLAG_VIDEO_KEYFRAME  = 0x02; // payload starts with an IDR
 constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
+
+// ---- Mirror request/status (MSG_MIRROR_REQUEST / MSG_MIRROR_STATUS) --------
+//
+// The one-byte form (payload[0] = 1 start / 0 stop) is still accepted so an
+// older tablet keeps working; the longer form carries what to capture and how.
+//
+// MSG_MIRROR_REQUEST payload:
+//   [0] action  - MIRROR_STOP / START / RECONFIGURE
+//   [1] source  - MIRROR_SRC_*
+//   [2] profile - MIRROR_PROFILE_*
+//
+// MSG_MIRROR_STATUS payload:
+//   [0]   state   - 1 capturing, 0 stopped
+//   [1]   source  - the source actually running
+//   [2]   profile - the profile actually running
+//   [3-4] width   - encoded width, big-endian
+//   [5-6] height  - encoded height, big-endian
+//   [7]   fps     - encoded frame rate
+//
+// The tablet reports what it *applied*, not what was asked of it. The encoder
+// falls back when a profile is unsupported, and a dashboard that echoed the
+// request instead of the result is how we ended up believing the mirror was
+// running at a resolution it had never used.
+constexpr uint8_t MIRROR_STOP        = 0;
+constexpr uint8_t MIRROR_START       = 1;
+constexpr uint8_t MIRROR_RECONFIGURE = 2;  // change source/profile while running
+
+constexpr uint8_t MIRROR_SRC_SCREEN       = 0;
+constexpr uint8_t MIRROR_SRC_CAMERA_FRONT = 1;
+constexpr uint8_t MIRROR_SRC_CAMERA_BACK  = 2;
+
+// Named for what they are for, because the numbers mislead. This tablet has no
+// hardware AVC encoder - only software - so 1920x1080 at 60 is rejected by the
+// codec itself and the honest ceiling at full height is around 50.
+constexpr uint8_t MIRROR_PROFILE_SMOOTH = 0;  // 1280x800 @ 60 - the only true 60
+constexpr uint8_t MIRROR_PROFILE_SHARP  = 1;  // 1920x1080 @ 30 - steady, readable
+constexpr uint8_t MIRROR_PROFILE_MAX    = 2;  // 1920x1080 uncapped - measured, ~36-52
 
 constexpr uint8_t REV_STOP_PROJECTION_REVOKED = 1;
 constexpr uint8_t REV_STOP_USER               = 2;
