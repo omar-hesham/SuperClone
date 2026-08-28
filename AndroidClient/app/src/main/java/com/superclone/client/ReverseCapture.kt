@@ -353,7 +353,9 @@ class ReverseCapture(
                     Log.i(
                         tag,
                         "${statFrames * 1000.0 / elapsed}fps " +
-                            "${statBytes * 8.0 / elapsed / 1000.0}Mbit/s session=${connectionManager.hasSession}",
+                            "${statBytes * 8.0 / elapsed / 1000.0}Mbit/s " +
+                            "shed=${connectionManager.droppedFrames}/${connectionManager.droppedGops}gop " +
+                            "session=${connectionManager.hasSession}",
                     )
                     statStarted = now
                     statFrames = 0

@@ -44,6 +44,11 @@ class ReverseConnectionManager(
         session?.takeIf { it.isAlive }?.sendVideo(accessUnit, flags) ?: false
 
     val hasSession: Boolean get() = session?.isAlive == true
+
+    // Frames the send queue had to shed, so a tablet-side backlog shows up in
+    // the log instead of only as missing pictures at the far end.
+    val droppedFrames: Long get() = session?.droppedFrameCount() ?: 0
+    val droppedGops: Long get() = session?.droppedGopCount() ?: 0
     val currentGeneration: Int get() = generation
 
     private fun loop() {

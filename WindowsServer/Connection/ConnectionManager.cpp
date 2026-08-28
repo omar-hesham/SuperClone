@@ -134,7 +134,13 @@ void ConnectionManager::AcceptLoop(SOCKET listenSocket, TransportKind kind) {
             }
             return;
         }
-        // Handshake off the accept thread so a stalled client can't block new connections.
+        // Handshake off the accept thread so a stalled client can't block new
+        // connections. Count it BEFORE detaching: the counter used to be
+        // incremented inside the new thread, so between the detach and the
+        // thread being scheduled it still read zero. Stop() waits on that
+        // counter, and could therefore return - destroying this object - while
+        // a handshake thread was about to start using it.
+        ++m_PendingHandshakes;
         std::thread(&ConnectionManager::HandleAccepted, this, client, kind).detach();
     }
 }
@@ -162,9 +168,8 @@ void ConnectionManager::WifiRebindLoop() {
 }
 
 void ConnectionManager::HandleAccepted(SOCKET socket, TransportKind kind) {
-    // Keep Stop() honest: it must not return while a detached handshake thread
-    // can still touch this object.
-    ++m_PendingHandshakes;
+    // The count was taken by the accept thread before this one was detached;
+    // this guard only has to release it, on every exit path.
     struct PendingGuard {
         std::atomic<int>& counter;
         ~PendingGuard() { --counter; }
