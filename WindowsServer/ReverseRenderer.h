@@ -10,6 +10,8 @@
 #include <mutex>
 #include <string>
 
+#include "VirtualCamera.h"
+
 namespace superclone {
 
 // Owned and called only by the reverse worker thread. It intentionally owns a
@@ -64,6 +66,27 @@ private:
     ID3D11DeviceContext* m_Context = nullptr;
     IDXGISwapChain* m_SwapChain = nullptr;
     ID3D11Texture2D* m_BackBuffer = nullptr;
+
+public:
+    // Wires the stream out to Windows as a camera device. Optional: null simply
+    // means the picture stays in this window. The renderer owns the conversion
+    // because it already has the device, the context and the frame.
+    void SetVirtualCamera(VirtualCamera* camera) { m_VirtualCamera = camera; }
+
+private:
+    // A second processor, because the on-screen one is sized to the window and
+    // letterboxes; a camera wants the picture at its own size with no bars.
+    bool EnsureCameraTargets(UINT sourceWidth, UINT sourceHeight);
+    void PublishToCamera(ID3D11Texture2D* texture, UINT subresource,
+                         UINT sourceWidth, UINT sourceHeight);
+
+    VirtualCamera* m_VirtualCamera = nullptr;
+    ID3D11VideoProcessor* m_CamProcessor = nullptr;
+    ID3D11VideoProcessorEnumerator* m_CamEnum = nullptr;
+    ID3D11Texture2D* m_CamTarget = nullptr;    // BGRA, source size
+    ID3D11Texture2D* m_CamStaging = nullptr;   // CPU-readable copy of the above
+    UINT m_CamWidth = 0;
+    UINT m_CamHeight = 0;
     ID3D11RenderTargetView* m_RenderTarget = nullptr;
     ID3D11VideoDevice* m_VideoDevice = nullptr;
     ID3D11VideoContext* m_VideoContext = nullptr;

@@ -323,6 +323,93 @@ bool ReverseRenderer::EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight) 
     return true;
 }
 
+bool ReverseRenderer::EnsureCameraTargets(UINT sourceWidth, UINT sourceHeight) {
+    if (m_CamProcessor && m_CamWidth == sourceWidth && m_CamHeight == sourceHeight) return true;
+    ReleaseCom(m_CamProcessor);
+    ReleaseCom(m_CamEnum);
+    ReleaseCom(m_CamTarget);
+    ReleaseCom(m_CamStaging);
+    m_CamWidth = m_CamHeight = 0;
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    desc.InputWidth = sourceWidth;
+    desc.InputHeight = sourceHeight;
+    desc.OutputWidth = sourceWidth;
+    desc.OutputHeight = sourceHeight;
+    desc.InputFrameRate.Numerator = 60;
+    desc.InputFrameRate.Denominator = 1;
+    desc.OutputFrameRate.Numerator = 60;
+    desc.OutputFrameRate.Denominator = 1;
+    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    if (FAILED(m_VideoDevice->CreateVideoProcessorEnumerator(&desc, &m_CamEnum)) ||
+        FAILED(m_VideoDevice->CreateVideoProcessor(m_CamEnum, 0, &m_CamProcessor))) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC tex{};
+    tex.Width = sourceWidth;
+    tex.Height = sourceHeight;
+    tex.MipLevels = 1;
+    tex.ArraySize = 1;
+    tex.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    tex.SampleDesc.Count = 1;
+    tex.Usage = D3D11_USAGE_DEFAULT;
+    tex.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(m_Device->CreateTexture2D(&tex, nullptr, &m_CamTarget))) return false;
+
+    tex.Usage = D3D11_USAGE_STAGING;
+    tex.BindFlags = 0;
+    tex.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(m_Device->CreateTexture2D(&tex, nullptr, &m_CamStaging))) return false;
+
+    m_CamWidth = sourceWidth;
+    m_CamHeight = sourceHeight;
+    return true;
+}
+
+void ReverseRenderer::PublishToCamera(ID3D11Texture2D* texture, UINT subresource,
+                                       UINT sourceWidth, UINT sourceHeight) {
+    if (!m_VirtualCamera) return;
+    // Sizing the device to the stream means a profile change resizes the camera
+    // too; softcam handles that by recreating, and consumers reopen.
+    if (!m_VirtualCamera->Start(sourceWidth, sourceHeight, 30.0)) return;
+    // Nothing has the camera open, so skip the conversion entirely - this is
+    // what keeps the feature free when it is not being used.
+    if (!m_VirtualCamera->HasConsumer()) return;
+    if (!EnsureCameraTargets(sourceWidth, sourceHeight)) return;
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
+    inputDesc.FourCC = 0;
+    inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    inputDesc.Texture2D.MipSlice = 0;
+    inputDesc.Texture2D.ArraySlice = subresource;
+    ID3D11VideoProcessorInputView* inputView = nullptr;
+    if (FAILED(m_VideoDevice->CreateVideoProcessorInputView(
+            texture, m_CamEnum, &inputDesc, &inputView))) {
+        return;
+    }
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+    outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    outputDesc.Texture2D.MipSlice = 0;
+    ID3D11VideoProcessorOutputView* outputView = nullptr;
+    if (FAILED(m_VideoDevice->CreateVideoProcessorOutputView(
+            m_CamTarget, m_CamEnum, &outputDesc, &outputView))) {
+        inputView->Release();
+        return;
+    }
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inputView;
+    const HRESULT hr = m_VideoContext->VideoProcessorBlt(m_CamProcessor, outputView, 0, 1, &stream);
+    outputView->Release();
+    inputView->Release();
+    if (FAILED(hr)) return;
+
+    m_Context->CopyResource(m_CamStaging, m_CamTarget);
+    m_VirtualCamera->Publish(m_Context, m_CamStaging);
+}
+
 bool ReverseRenderer::PresentNv12(
         ID3D11Texture2D* texture, UINT subresource, UINT sourceWidth, UINT sourceHeight) {
     if (!texture || !m_Window || !m_BackBuffer || sourceWidth == 0 || sourceHeight == 0 ||
@@ -380,6 +467,9 @@ bool ReverseRenderer::PresentNv12(
     hr = m_VideoContext->VideoProcessorBlt(m_VideoProcessor, outputView, 0, 1, &stream);
     outputView->Release();
     inputView->Release();
+    // Offer the same frame to Windows as a camera. Costs nothing until some
+    // application actually opens the device.
+    PublishToCamera(texture, subresource, sourceWidth, sourceHeight);
     // Present without waiting for vsync. SyncInterval=0 lets the worker thread
     // decode and present at the source rate instead of blocking ~one refresh
     // per frame behind the monitor. Tearing is irrelevant for a mirror, and the
@@ -569,6 +659,10 @@ void ReverseRenderer::Shutdown() {
     ReleaseCom(m_RenderTarget);
     ReleaseCom(m_BackBuffer);
     ReleaseCom(m_DrmStaging);
+    ReleaseCom(m_CamProcessor);
+    ReleaseCom(m_CamEnum);
+    ReleaseCom(m_CamTarget);
+    ReleaseCom(m_CamStaging);
     ReleaseCom(m_SwapChain);
     ReleaseCom(m_Context);
     ReleaseCom(m_Device);

@@ -71,6 +71,7 @@
     <ClCompile Include="Protocol.cpp" />
     <ClCompile Include="ProtocolGate.cpp" />
     <ClCompile Include="ReverseRenderer.cpp" />
+    <ClCompile Include="VirtualCamera.cpp" />
     <ClCompile Include="ReverseVideoReceiver.cpp" />
     <ClCompile Include="ReverseVideoSink.cpp" />
     <ClCompile Include="Transport\AdbProcess.cpp" />

@@ -56,6 +56,11 @@ public:
 
     void SetControlEnabled(bool on) { m_ControlEnabled = on; }
 
+    // Offers every presented frame to Windows as a camera device as well as to
+    // the window. Null leaves the picture here, which is what happens when
+    // softcam is not installed.
+    void SetVirtualCamera(VirtualCamera* camera) { m_Renderer.SetVirtualCamera(camera); }
+
 private:
     struct AccessUnit {
         uint8_t flags = 0;

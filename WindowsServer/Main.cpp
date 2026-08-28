@@ -432,6 +432,13 @@ int main(int argc, char* argv[]) {
         connectionMgr.SendReverseControl(0x10, "");
     });
 
+    // Offer the tablet's stream to Windows as a camera, so Zoom and OBS can
+    // select it. Entirely optional: the device is a DirectShow filter that has
+    // to be registered separately, and without it everything else still works.
+    // The frames only cost anything once something actually opens the camera.
+    VirtualCamera virtualCamera;
+    reverseSink.SetVirtualCamera(&virtualCamera);
+
     // K1b live control channel. Lazily started the first time a reverse mirror
     // session becomes active (see main loop); stops with the mirror. A single
     // ControlChannel is shared with the renderer's mouse sink.
