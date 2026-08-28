@@ -812,6 +812,9 @@ int main(int argc, char* argv[]) {
     // A mirror request the tablet has not answered by this point is treated as
     // lost. Without it a request that vanished left the window pending forever.
     auto mirrorRequestDeadline = std::chrono::steady_clock::now();
+    // Control-channel start is expensive and can fail repeatedly; these pace it.
+    auto controlRetryAt = std::chrono::steady_clock::now();
+    int controlFailures = 0;
 
     auto revStatWindowStart = std::chrono::steady_clock::now();
     while (g_Running) {
@@ -873,20 +876,43 @@ int main(int argc, char* argv[]) {
         // reverse window's mouse is already wired to liveControl via the sink
         // above. Stop it the moment the mirror drops so the agent is not left
         // running on the device.
-        if (reverseConnected && !liveControlStarted) {
+        // Starting the control channel pushes a dex over adb and launches a
+        // process on the device - seconds of work, and it can fail for reasons
+        // that will still be true a millisecond later. This used to retry on
+        // every pass of the loop: one observed session made 576 attempts, each
+        // spawning its own adb push, which saturated the USB link and left the
+        // tablet unresponsive for two minutes until it was unplugged. The retry
+        // now backs off, so a failing device is a slow warning rather than a
+        // denial of service against the thing we are trying to talk to.
+        if (reverseConnected && !liveControlStarted
+            && std::chrono::steady_clock::now() >= controlRetryAt) {
             std::wstring adbPath = adbMgr.AdbPath();
             if (!adbPath.empty()) {
                 if (liveControlDex.empty()) liveControlDex = ResolveControlDex();
                 if (liveControlDex.empty()) {
                     std::cerr << "[control] no ControlAgent dex found - mouse control disabled"
                               << std::endl;
+                    // Nothing about a missing file improves by asking again.
+                    controlRetryAt = std::chrono::steady_clock::now() + std::chrono::hours(24);
                 } else {
                     const std::string serial = getDeviceSerial();
                     if (liveControl.Start(adbPath, serial, liveControlDex)) {
                         liveControlStarted = true;
+                        controlFailures = 0;
+                        controlRetryAt = std::chrono::steady_clock::now();
                         std::cout << "[control] live channel started (mirror on)" << std::endl;
                     } else {
-                        std::cerr << "[control] live channel failed to start" << std::endl;
+                        // 2s, 4s, 8s, 16s, then every 30s. Long enough that adb
+                        // is left alone to recover, short enough that plugging
+                        // the tablet back in is noticed without a restart.
+                        ++controlFailures;
+                        const int backoffSeconds =
+                            controlFailures >= 5 ? 30 : (1 << controlFailures);
+                        controlRetryAt = std::chrono::steady_clock::now()
+                                       + std::chrono::seconds(backoffSeconds);
+                        std::cerr << "[control] live channel failed to start (attempt "
+                                  << controlFailures << ") - retrying in "
+                                  << backoffSeconds << "s" << std::endl;
                     }
                 }
             }
@@ -894,6 +920,8 @@ int main(int argc, char* argv[]) {
         if (!reverseConnected && liveControlStarted) {
             liveControl.Stop();
             liveControlStarted = false;
+            controlFailures = 0;
+            controlRetryAt = std::chrono::steady_clock::now();
             std::cout << "[control] live channel stopped (mirror off)" << std::endl;
         }
         if (testReverseSink && reverseGate.Finished()) {

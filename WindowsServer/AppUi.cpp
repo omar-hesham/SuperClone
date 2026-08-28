@@ -199,22 +199,25 @@ void DrawStatus(HWND hwnd, HDC dc) {
     line(L"Display", buf);
 
     if (mirroring) {
-        line(L"Showing", appliedMode == MIRROR_MODE_REVERSE_FRONT_CAMERA
-                             ? L"Tablet front camera -> PC"
-                       : appliedMode == MIRROR_MODE_REVERSE_BACK_CAMERA
-                             ? L"Tablet back camera -> PC"
-                             : L"Tablet screen -> PC");
+        // Source and control availability share one line. They were two, which
+        // pushed the Live row down onto the TRANSPORT heading and hid the very
+        // numbers this row exists to show - the status block has to fit above
+        // the controls, and control availability is a short enough fact to ride
+        // along with what it qualifies.
+        //
+        // Availability, not a setting: a camera image is not the tablet's
+        // screen, so a pointer aimed at it has nothing to mean.
+        const bool controllable = appliedMode == MIRROR_MODE_REVERSE_SCREEN;
+        std::wstring showing =
+            appliedMode == MIRROR_MODE_REVERSE_FRONT_CAMERA ? L"Tablet front camera"
+          : appliedMode == MIRROR_MODE_REVERSE_BACK_CAMERA  ? L"Tablet back camera"
+                                                            : L"Tablet screen";
+        showing += controllable ? L" -> PC  (mouse + keyboard)"
+                                : L" -> PC  (no control)";
+        line(L"Showing", showing);
     } else {
         const std::string showing = s.GetText(&s.showingTarget);
         line(L"Showing", showing.empty() ? L"-" : Widen(showing));
-    }
-
-    // Availability, not a setting. A camera image is not the tablet's screen,
-    // so control has nothing to point at while one is the source.
-    if (mirroring) {
-        line(L"Control", appliedMode == MIRROR_MODE_REVERSE_SCREEN
-                             ? L"Mouse and keyboard"
-                             : L"Unavailable with a camera");
     }
 
     const std::string enc = s.GetText(&s.encoderName);
