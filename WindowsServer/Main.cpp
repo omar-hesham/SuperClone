@@ -436,23 +436,25 @@ int main(int argc, char* argv[]) {
     // session becomes active (see main loop); stops with the mirror. A single
     // ControlChannel is shared with the renderer's mouse sink.
     superclone::ControlChannel liveControl;
-    bool liveControlStarted = false;
+    // Read by the pointer/key/text sinks, which run on the reverse video worker,
+    // and written by the main loop as the mirror comes and goes.
+    std::atomic<bool> liveControlStarted{ false };
     std::wstring liveControlDex;
     reverseSink.SetPointerSink([&liveControl, &liveControlStarted](
             uint8_t type, float nx, float ny, float pressure, bool stylus) {
-        if (liveControlStarted && liveControl.IsConnected())
+        if (liveControlStarted.load() && liveControl.IsConnected())
             liveControl.SendPointer(type, nx, ny, pressure, stylus);
     });
     // K2 keyboard: key + text routes share the live control channel's lifecycle
     // with the pointer sink (only while the mirror session is connected).
     reverseSink.SetKeySink([&liveControl, &liveControlStarted](
             uint16_t keyCode, uint8_t action, uint8_t meta) {
-        if (liveControlStarted && liveControl.IsConnected())
+        if (liveControlStarted.load() && liveControl.IsConnected())
             liveControl.SendKey(keyCode, action, meta);
     });
     reverseSink.SetTextSink([&liveControl, &liveControlStarted](
             const std::wstring& text) {
-        if (liveControlStarted && liveControl.IsConnected())
+        if (liveControlStarted.load() && liveControl.IsConnected())
             liveControl.SendText(text);
     });
     ConnectionManager::Config config;
@@ -537,7 +539,20 @@ int main(int argc, char* argv[]) {
     connectionMgr.SetTransportPolicy(appliedTransportPolicy);
 
     AdbTransportManager adbMgr;
-    std::string lastDeviceSerial;   // serial of the last Ready USB device
+    // Serial of the last Ready USB device. Written by adb's device-watch thread
+    // and read by the main loop when it starts the control channel, so it needs
+    // real ownership: a std::string torn mid-assignment hands the reader a
+    // pointer into a buffer that is being freed.
+    std::mutex deviceSerialMutex;
+    std::string lastDeviceSerial;
+    auto setDeviceSerial = [&](const std::string& s) {
+        std::lock_guard<std::mutex> lock(deviceSerialMutex);
+        lastDeviceSerial = s;
+    };
+    auto getDeviceSerial = [&]() {
+        std::lock_guard<std::mutex> lock(deviceSerialMutex);
+        return lastDeviceSerial;
+    };
     if (noUsb) {
         std::cout << "[adb] --no-usb: not installing a reverse tunnel; "
                      "clients must reach the Wi-Fi listener" << std::endl;
@@ -545,9 +560,9 @@ int main(int argc, char* argv[]) {
     else if (adbMgr.Initialize()) {
         std::wcout << L"[adb] using " << adbMgr.AdbPath() << std::endl;
         adbMgr.Start(8080 /*tablet-side port*/, connectionMgr.UsbPort(),
-            [&lastDeviceSerial](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
+            [&setDeviceSerial](AdbTransportManager::DeviceEvent ev, const std::string& serial, const std::string& detail) {
                 if (ev == AdbTransportManager::DeviceEvent::Ready && !serial.empty())
-                    lastDeviceSerial = serial;
+                    setDeviceSerial(serial);
                 const char* name = "?";
                 switch (ev) {
                 case AdbTransportManager::DeviceEvent::AdbMissing:    name = "ADB-MISSING"; break;
@@ -759,7 +774,7 @@ int main(int argc, char* argv[]) {
                     std::cerr << "[control] no ControlAgent dex found - mouse control disabled"
                               << std::endl;
                 } else {
-                    const std::string serial = lastDeviceSerial;
+                    const std::string serial = getDeviceSerial();
                     if (liveControl.Start(adbPath, serial, liveControlDex)) {
                         liveControlStarted = true;
                         std::cout << "[control] live channel started (mirror on)" << std::endl;
