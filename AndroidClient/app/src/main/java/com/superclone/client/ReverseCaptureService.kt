@@ -1,16 +1,16 @@
 package com.superclone.client
 
-import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
+import android.media.projection.MediaProjection
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.superclone.client.connection.ReverseConnectionManager
 import com.superclone.client.protocol.PairingIdentity
@@ -18,24 +18,118 @@ import com.superclone.client.protocol.Protocol
 import com.superclone.client.transport.Transport
 import com.superclone.client.transport.UsbAdbTransport
 import com.superclone.client.transport.WifiTransport
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
-/** Owns the target-34 mediaProjection foreground lifetime and reverse socket. */
+/**
+ * Owns the target-34 mediaProjection foreground lifetime, the reverse video
+ * socket, and (this task) the serialized executor that turns a desired
+ * `(mode, profile)` into whatever the tablet actually has to do to get
+ * there - see docs/superpowers/specs/2026-08-28-reverse-mode-state-design.md
+ * Sec4, which this class implements step for step.
+ */
 class ReverseCaptureService : Service() {
     interface Listener {
         fun onCaptureState(active: Boolean, detail: String)
+
+        /**
+         * The transition settled. `result` and `reason` follow the protocol.
+         * `mode`/`profile` are what is ACTUALLY running now - on a rollback
+         * that is the mode restored, never the one that was attempted; on a
+         * full stop it is Forward. The PC trusts this field unconditionally
+         * to paint its dashboard (spec Sec1 "desired vs applied"), so this is
+         * the one value in this whole file that must never be a guess.
+         *
+         * `unsolicited` marks a status that is not a reply to a specific PC
+         * revision - the on-tablet toggle, or the capture dying on its own -
+         * so the sender can set wire byte 14 bit 0 correctly (spec Sec3/Sec6).
+         */
+        fun onModeApplied(revision: Int, mode: Int, profile: Int, result: Int, reason: Int, unsolicited: Boolean)
+
+        /**
+         * Still working. Repeated roughly every two seconds while a
+         * transition runs, so the PC's 8s silence timeout (spec Sec6) measures
+         * silence rather than slowness - a consent dialog left open for a
+         * minute and a camera that is slow to open on a hot device are both
+         * covered by the same repeating pulse, with no special case for
+         * either. `stage` is one of Protocol.MIRROR_STAGE_*.
+         */
+        fun onModeProgress(revision: Int, stage: Int, unsolicited: Boolean)
+
+        /**
+         * Brings the activity to the foreground and satisfies whatever
+         * [mode] requires the user to answer - camera permission and/or
+         * fresh MediaProjection consent - blocking the calling thread (the
+         * transition executor, never the UI thread) until the answer is in.
+         *
+         * Spec Sec4: anything the user must answer happens with the activity
+         * already in front, and only then does placement move to wherever
+         * the target mode finally needs it - so this always brings the
+         * activity forward first, regardless of what [mode] ultimately wants.
+         *
+         * A freshly granted MediaProjection is handed back via
+         * [pendingFreshProjection] rather than a return value: acquiring one
+         * is the one sub-case a plain "was the user satisfied" boolean
+         * cannot carry, and not every call produces one.
+         *
+         * Returns false if nothing is bound to answer, or the user refuses.
+         */
+        fun requestUserPrerequisites(mode: Int): Boolean
+
+        /**
+         * Moves the app to [placement] and confirms it arrived. FOREGROUND is
+         * confirmed by the activity's own `onResume`, never assumed (spec
+         * Sec4: a background-activity-start can be silently refused, and
+         * continuing past that would go on to open a camera the system will
+         * simply deny). BACKGROUND has no equivalent signal and is treated as
+         * effective once requested, matching `moveTaskToBack` itself.
+         */
+        fun movePlacement(placement: Placement): Boolean
     }
 
     inner class LocalBinder : Binder() {
         val service: ReverseCaptureService get() = this@ReverseCaptureService
     }
 
+    private val tag = "SuperClone_RevService"
     private val binder = LocalBinder()
     private var listener: Listener? = null
     private var capture: ReverseCapture? = null
     private var connectionManager: ReverseConnectionManager? = null
     private var foreground = false
 
+    // Every ReverseCapture this service builds captures its own generation
+    // number at construction. Capture.stop() notifies asynchronously (posted
+    // to the main looper - see ReverseCapture.stop's doc), so when startFor()
+    // replaces a live capture with a fresh one, the OLD object's eventual
+    // notification must not be allowed to clobber state the NEW object
+    // already owns. Bumping this before tearing the old one down closes that
+    // window: by the time any notification from the old generation runs, the
+    // comparison below has already moved on.
+    @Volatile private var captureGeneration = 0
+
     val isCapturing: Boolean get() = capture?.isRunning == true
+
+    /** What is actually running, right now - never what was last attempted.
+     *  Updated in exactly one place: [report], at the moment a transition
+     *  (or an unplanned capture death) commits to a new truth. */
+    @Volatile var appliedMode: Int = Protocol.MIRROR_MODE_FORWARD; private set
+    @Volatile var appliedProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH; private set
+    val appliedWidth: Int get() = capture?.appliedWidth ?: 0
+    val appliedHeight: Int get() = capture?.appliedHeight ?: 0
+    val appliedFps: Int get() = capture?.appliedFps ?: 0
+    val appliedRotation: Int get() = capture?.appliedRotation ?: 0
+
+    /**
+     * Set by a Listener's requestUserPrerequisites() implementation right
+     * before it returns true for a mode that needed fresh MediaProjection
+     * consent; consumed (read-and-cleared) by [startFor]. Public because the
+     * grant is obtained on the Activity side, which already holds a
+     * reference to this service through the normal bind - no extra plumbing
+     * earns its keep here.
+     */
+    @Volatile var pendingFreshProjection: MediaProjection? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -49,32 +143,303 @@ class ReverseCaptureService : Service() {
         value?.onCaptureState(isCapturing, if (isCapturing) "Mirror active" else "Mirror off")
     }
 
-    /** What the mirror is currently delivering, for the status the PC believes. */
-    val appliedProfile: Int get() = capture?.appliedProfile ?: Protocol.MIRROR_PROFILE_SMOOTH
-    val appliedSource: Int get() = capture?.appliedSource ?: ReverseCapture.SOURCE_SCREEN
-    val appliedWidth: Int get() = capture?.appliedWidth ?: 0
-    val appliedHeight: Int get() = capture?.appliedHeight ?: 0
-    val appliedFps: Int get() = capture?.appliedFps ?: 0
-    val appliedRotation: Int get() = capture?.appliedRotation ?: 0
+    // ---- The serialized transition executor -------------------------------
+    //
+    // Transitions run one at a time, on one thread.
+    //
+    // Revisions keep the PC's view honest; they do nothing about two
+    // transitions executing at once. Clicking through three sources quickly
+    // could start one, let the next in during a permission callback, and have
+    // a third arrive while the first was rolling back - leaving the device
+    // holding resources from three different modes.
+    private val transitionExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "scln-transition").apply { isDaemon = true }
+    }
+
+    // One shared ticker for the repeating InProgress pulse - only one
+    // transition ever runs at a time, so only one pulse is ever needed.
+    private val progressTicker = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "scln-transition-progress").apply { isDaemon = true }
+    }
+    @Volatile private var progressFuture: ScheduledFuture<*>? = null
+    @Volatile private var currentStage = Protocol.MIRROR_REASON_NONE
+
+    // The newest thing asked for. A transition re-reads this at every point
+    // where it waits, and abandons itself if it has been superseded - so
+    // intermediate revisions may be skipped entirely, which is correct: the
+    // user is asking about the destination, not the journey.
+    @Volatile private var latestRevision = 0
+    @Volatile private var latestMode = Protocol.MIRROR_MODE_FORWARD
+    @Volatile private var latestProfile = Protocol.MIRROR_PROFILE_SMOOTH
+    @Volatile private var latestUnsolicited = false
+
+    /** The revision requestMode was last called with. Exposed so a
+     *  tablet-local trigger (the on-screen "Mirror to PC" toggle) can reuse
+     *  it rather than invent one of its own - revisions belong to the PC
+     *  (spec Sec1), and a tablet-initiated change is instead reported
+     *  unsolicited, which bypasses revision comparison entirely (spec Sec6). */
+    val currentRevision: Int get() = latestRevision
+
+    fun requestMode(revision: Int, mode: Int, profile: Int, unsolicited: Boolean = false) {
+        latestRevision = revision
+        latestMode = mode
+        latestProfile = profile
+        latestUnsolicited = unsolicited
+        transitionExecutor.execute { runTransition(revision) }
+    }
+
+    /** True while this transition is still the newest thing asked for. */
+    private fun stillCurrent(revision: Int) = revision == latestRevision
+
+    private fun runTransition(revision: Int) {
+        if (!stillCurrent(revision)) return
+        val fromMode = appliedMode
+        val fromProfile = appliedProfile
+        val toMode = latestMode
+        val toProfile = latestProfile
+        val unsolicited = latestUnsolicited
+        val plan = planTransition(fromMode, fromProfile, toMode, toProfile)
+        if (plan.tearDown.isEmpty() && plan.bringUp.isEmpty()) {
+            report(revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_APPLIED, Protocol.MIRROR_REASON_NONE, unsolicited)
+            return
+        }
+        startProgress(revision, Protocol.MIRROR_REASON_NONE, unsolicited)
+        try {
+            applyPlan(revision, plan, fromMode, fromProfile, toMode, toProfile, unsolicited)
+        } finally {
+            stopProgress()
+        }
+    }
+
+    /** The one place applied state changes, and the one place a settled
+     *  outcome is reported. By the time this runs, whatever this transition
+     *  acquired is either fully live (Applied) or fully released
+     *  (RolledBack/Stopped) - see applyPlan. */
+    private fun report(revision: Int, mode: Int, profile: Int, result: Int, reason: Int, unsolicited: Boolean) {
+        appliedMode = mode
+        appliedProfile = profile
+        listener?.onModeApplied(revision, mode, profile, result, reason, unsolicited)
+    }
+
+    private fun startProgress(revision: Int, stage: Int, unsolicited: Boolean) {
+        currentStage = stage
+        listener?.onModeProgress(revision, stage, unsolicited)
+        progressFuture = progressTicker.scheduleWithFixedDelay({
+            if (stillCurrent(revision)) listener?.onModeProgress(revision, currentStage, unsolicited)
+        }, PROGRESS_PULSE_MS, PROGRESS_PULSE_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** Updates what the repeating pulse says without restarting its clock -
+     *  spec Sec6 resets the PC's 8s timer on every accepted pulse regardless
+     *  of stage, so changing the label here is enough. */
+    private fun setStage(revision: Int, stage: Int, unsolicited: Boolean) {
+        currentStage = stage
+        listener?.onModeProgress(revision, stage, unsolicited)
+    }
+
+    private fun stopProgress() {
+        progressFuture?.cancel(false)
+        progressFuture = null
+    }
+
+    private fun isCameraMode(mode: Int) =
+        mode == Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA || mode == Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA
+
+    private fun movePlacement(placement: Placement): Boolean = listener?.movePlacement(placement) ?: false
+    private fun requestUserPrerequisites(mode: Int): Boolean = listener?.requestUserPrerequisites(mode) ?: false
 
     /**
-     * Changes quality or capture source on a running mirror. Returns false if
-     * nothing is running or the new configuration could not be applied - the
-     * caller reports what is actually live, not what was asked for.
+     * Applies one transition. Follows spec Sec4's sequence: satisfy what the
+     * user must answer (activity forced to the foreground for it), re-check
+     * the revision, ensure the foreground service, move the activity to its
+     * final placement, re-check again, then acquire.
      */
-    fun reconfigure(mirrorProfile: Int, mirrorSource: Int): Boolean =
-        capture?.reconfigure(mirrorProfile, mirrorSource) ?: false
+    private fun applyPlan(
+        revision: Int,
+        plan: TransitionPlan,
+        fromMode: Int,
+        fromProfile: Int,
+        toMode: Int,
+        toProfile: Int,
+        unsolicited: Boolean,
+    ) {
+        // Anything the user has to answer happens with the activity in
+        // front, before the app is moved to wherever the target finally
+        // wants it. The other order raises a consent dialog behind a
+        // backgrounded app, where nobody can answer it.
+        if (plan.bringUp.contains(Step.CAMERA_PERMISSION) || plan.bringUp.contains(Step.CONSENT)) {
+            setStage(
+                revision,
+                if (plan.bringUp.contains(Step.CONSENT)) Protocol.MIRROR_STAGE_AWAITING_CONSENT
+                else Protocol.MIRROR_STAGE_AWAITING_PERMISSION,
+                unsolicited,
+            )
+            val granted = requestUserPrerequisites(toMode)
+            if (!granted) {
+                releaseUnusedProjection()
+                report(
+                    revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_ROLLED_BACK,
+                    if (plan.bringUp.contains(Step.CONSENT)) Protocol.MIRROR_REASON_CONSENT_DENIED
+                    else Protocol.MIRROR_REASON_CAMERA_PERMISSION,
+                    unsolicited,
+                )
+                return
+            }
+        }
+        if (!stillCurrent(revision)) {
+            // Overtaken right after the user answered. A freshly granted
+            // MediaProjection nobody is going to use is a live token, not
+            // nothing - release it rather than leave it for the next
+            // transition to discover (spec: "release whatever this
+            // transition already took"). The superseding transition asks
+            // again itself if it needs one.
+            releaseUnusedProjection()
+            return
+        }
 
-    fun startCapture(
-        resultCode: Int,
-        data: Intent,
-        mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
-        mirrorSource: Int = ReverseCapture.SOURCE_SCREEN,
-    ): Boolean {
-        if (isCapturing) return true
-        if (resultCode != Activity.RESULT_OK) return false
+        // The persistent foreground service (not the activity - that move is
+        // next), so it exists before the activity is asked to move, for
+        // every reverse target.
+        if (toMode != Protocol.MIRROR_MODE_FORWARD) ensureForeground()
+
+        setStage(revision, Protocol.MIRROR_STAGE_MOVING_ACTIVITY, unsolicited)
+        val placement = requirementsFor(toMode).placement
+        if (!movePlacement(placement)) {
+            releaseUnusedProjection()
+            report(revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_ROLLED_BACK,
+                Protocol.MIRROR_REASON_ACTIVITY_UNAVAILABLE, unsolicited)
+            return
+        }
+        if (!stillCurrent(revision)) {
+            // Nothing capture-side has been acquired yet, so there is
+            // nothing here to release. The placement move this transition
+            // made is not undone either - the superseding transition makes
+            // its own movePlacement call for wherever IT needs to be, which
+            // corrects this one's as a side effect.
+            releaseUnusedProjection()
+            return
+        }
+
+        if (toMode == Protocol.MIRROR_MODE_FORWARD) {
+            releaseUnusedProjection()
+            stopCapture(Protocol.REV_STOP_USER, "Returned to drawing")
+            report(revision, toMode, toProfile, Protocol.MIRROR_RESULT_APPLIED, Protocol.MIRROR_REASON_NONE, unsolicited)
+            return
+        }
+
+        setStage(
+            revision,
+            if (isCameraMode(toMode)) Protocol.MIRROR_STAGE_OPENING_CAMERA else Protocol.MIRROR_STAGE_STARTING_ENCODER,
+            unsolicited,
+        )
+        // A genuine entry into ReverseScreen needs a projection this object
+        // has not spent yet (Sec4: a token cannot be reused for a second
+        // createVirtualDisplay), which the existing `capture` - if any - can
+        // never have, because reaching ReverseScreen from anywhere else is
+        // exactly the case that requires one. startFor() owns building that
+        // replacement; capture.applyMode() is only ever asked to become
+        // something the running object can honestly deliver.
+        val needsFreshCapture = plan.bringUp.contains(Step.CONSENT) || capture == null
+        val ok = if (needsFreshCapture) startFor(toMode, toProfile)
+                 else capture!!.applyMode(toMode, toProfile, plan.closeCameraFirst)
+
+        if (ok && !stillCurrent(revision)) {
+            // Built successfully, but overtaken while building it. Only the
+            // newest transition's outcome is reported, so this one reports
+            // nothing - and what it just built is released so the queued
+            // transition, which computes its own plan from appliedMode /
+            // appliedProfile (still fromMode / fromProfile - untouched
+            // above), does not find a camera or encoder it does not know
+            // about.
+            capture?.stop(Protocol.REV_STOP_USER, "Superseded before commit")
+            return
+        }
+        if (ok) {
+            report(revision, toMode, toProfile, Protocol.MIRROR_RESULT_APPLIED, Protocol.MIRROR_REASON_NONE, unsolicited)
+        } else {
+            // Restore what was last fully applied - never the half-built
+            // state we were abandoning.
+            val restoredMode: Int
+            val restoredOk: Boolean
+            if (fromMode == Protocol.MIRROR_MODE_FORWARD) {
+                stopCapture(Protocol.REV_STOP_CAPTURE_ERROR, "Could not apply the requested mode")
+                restoredMode = Protocol.MIRROR_MODE_FORWARD
+                restoredOk = true
+            } else {
+                // `capture?.applyMode(...) ?: startFor(...)` looks like it
+                // would try startFor() whenever applyMode "does not work",
+                // but Elvis only falls through on null - a `false` return
+                // from an existing, non-null capture would short-circuit the
+                // whole expression to false and never attempt a fresh
+                // rebuild. Spelled out instead: try the existing object
+                // first (its own applyMode has already attempted its one
+                // internal retry-to-previous by the time it returns false),
+                // then fall back to a completely fresh build - which is also
+                // what runs when there was no existing object to begin with.
+                val existing = capture
+                val restoredOnExisting = existing != null &&
+                    existing.applyMode(fromMode, fromProfile, plan.closeCameraFirst)
+                restoredOk = restoredOnExisting || startFor(fromMode, fromProfile)
+                restoredMode = if (restoredOk) fromMode else Protocol.MIRROR_MODE_FORWARD
+                if (!restoredOk) stopCapture(Protocol.REV_STOP_CAPTURE_ERROR, "Neither mode could be applied")
+            }
+            // Placement follows whichever mode was actually landed on. A
+            // failed attempt at a target whose placement differs from
+            // fromMode's already moved the app there (step 6, above) - that
+            // move must not be left stranding the activity now that the
+            // transition is settling on something else.
+            movePlacement(requirementsFor(restoredMode).placement)
+            report(
+                revision, restoredMode, fromProfile,
+                if (restoredOk) Protocol.MIRROR_RESULT_ROLLED_BACK else Protocol.MIRROR_RESULT_STOPPED,
+                Protocol.MIRROR_REASON_ENCODER_FAILED, unsolicited,
+            )
+        }
+    }
+
+    private fun releaseUnusedProjection() {
+        pendingFreshProjection?.let { try { it.stop() } catch (_: Exception) {} }
+        pendingFreshProjection = null
+    }
+
+    /**
+     * Builds a fresh ReverseCapture for [toMode]/[toProfile] and starts it -
+     * either because nothing is running yet, or because the target needs a
+     * MediaProjection the current object cannot honestly reuse. Tears down
+     * whatever capture is currently live first, including its network
+     * session: the reverse video socket is not modelled as a Step in
+     * MirrorState, and rebuilding it costs a brief reconnect, not
+     * correctness - the PC's own reconnect-window handling (spec Sec6)
+     * already exists for exactly this kind of blink.
+     *
+     * [pendingFreshProjection], if set, is consumed here for a screen
+     * target; a camera target runs with no MediaProjection at all, matching
+     * ModeRequirements.needsProjectionConsent = false for camera modes.
+     */
+    private fun startFor(toMode: Int, toProfile: Int): Boolean {
+        val source = ReverseCapture.sourceForMode(toMode) ?: return false
+
+        // Bump first: any notification from the object about to be replaced,
+        // whenever it actually runs (it is posted async - see the class
+        // comment on captureGeneration), compares against a generation that
+        // has already moved on and becomes a no-op instead of clobbering
+        // what this call is about to build.
+        val myGeneration = ++captureGeneration
+        capture?.stop(Protocol.REV_STOP_USER, "Rebuilding for a fresh capture session")
+        connectionManager?.stop(Protocol.REV_STOP_USER, "Rebuilding for a fresh capture session")
+        connectionManager = null
+
+        val projection: MediaProjection? = if (toMode == Protocol.MIRROR_MODE_REVERSE_SCREEN) {
+            pendingFreshProjection ?: run {
+                Log.e(tag, "startFor: screen target with no fresh MediaProjection granted")
+                return false
+            }
+        } else {
+            null
+        }
+        pendingFreshProjection = null
+
         ensureForeground()
-
         val prefs = getSharedPreferences("superclone", Context.MODE_PRIVATE)
         val manager = ReverseConnectionManager(
             transportsProvider = {
@@ -99,28 +464,29 @@ class ReverseCaptureService : Service() {
         connectionManager = manager
         manager.start()
 
-        val projectionManager = getSystemService(MediaProjectionManager::class.java)
-        val projection = projectionManager.getMediaProjection(resultCode, data)
         val candidate = ReverseCapture(
             projection,
             manager,
             resources.displayMetrics,
             onStopped = { detail ->
-                capture = null
-                connectionManager = null
-                listener?.onCaptureState(false, detail)
-                finishForeground()
+                if (captureGeneration == myGeneration) {
+                    capture = null
+                    connectionManager = null
+                    appliedMode = Protocol.MIRROR_MODE_FORWARD
+                    listener?.onCaptureState(false, detail)
+                    finishForeground()
+                }
             },
-            // The camera source reaches CameraManager through this; the service
-            // outlives the activity, so it is the right Context to hand over.
+            // The camera source reaches CameraManager through this; the
+            // service outlives the activity, so it is the right Context.
             context = applicationContext,
         )
         capture = candidate
-        if (!candidate.start(mirrorProfile, mirrorSource)) {
-            capture = null
+        if (!candidate.start(toProfile, source)) {
+            if (captureGeneration == myGeneration) capture = null
             manager.stop(Protocol.REV_STOP_CAPTURE_ERROR, "Reverse capture failed to start")
             connectionManager = null
-            listener?.onCaptureState(false, "Reverse capture failed to start")
+            try { projection?.stop() } catch (_: Exception) {}
             finishForeground()
             return false
         }
@@ -147,37 +513,64 @@ class ReverseCaptureService : Service() {
         capture = null
         connectionManager?.stop(Protocol.REV_STOP_ACTIVITY, "Capture service destroyed")
         connectionManager = null
+        transitionExecutor.shutdownNow()
+        progressTicker.shutdownNow()
         super.onDestroy()
     }
 
     private fun ensureForeground() {
         if (foreground) return
-        val channelId = "superclone_reverse_capture"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(
-                    channelId,
+                    CHANNEL_ID,
                     "Tablet mirroring",
                     NotificationManager.IMPORTANCE_LOW,
                 ),
             )
         }
-        val launch = Intent(this, MainActivity::class.java)
+        startForeground(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
+        foreground = true
+    }
+
+    /**
+     * Rebuilds the persistent notification with a "Continue" action whose
+     * PendingIntent brings the activity forward - the documented fallback
+     * (spec Sec4) for when `FLAG_ACTIVITY_REORDER_TO_FRONT` alone does not
+     * survive Android's background-activity-start restrictions. A full-
+     * screen intent is deliberately not used; that mechanism is for calls
+     * and alarms and is restricted accordingly.
+     */
+    fun postContinueNotification() {
+        if (!foreground) return
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification("Tap Continue to finish switching modes", continueAction = true))
+    }
+
+    /** Reverts the notification to its resting text once the activity has
+     *  answered, so "Continue" does not linger after it has nothing to do. */
+    fun clearContinueNotification() {
+        if (!foreground) return
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
+    }
+
+    private fun buildNotification(text: String, continueAction: Boolean): android.app.Notification {
+        val launch = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK
+        }
         val pending = PendingIntent.getActivity(
-            this,
-            0,
-            launch,
+            this, 0, launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(this, channelId)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("SuperClone - Mirror to PC")
-            .setContentText("Your tablet screen is being captured")
+            .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pending)
-            .build()
-        startForeground(NOTIFICATION_ID, notification)
-        foreground = true
+        if (continueAction) builder.addAction(0, "Continue", pending)
+        return builder.build()
     }
 
     private fun finishForeground() {
@@ -189,5 +582,7 @@ class ReverseCaptureService : Service() {
     companion object {
         const val ACTION_PREPARE = "com.superclone.client.PREPARE_REVERSE_CAPTURE"
         private const val NOTIFICATION_ID = 0x5343
+        private const val CHANNEL_ID = "superclone_reverse_capture"
+        private const val PROGRESS_PULSE_MS = 2_000L
     }
 }

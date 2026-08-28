@@ -19,7 +19,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** MediaProjection -> surface AVC encoder -> independent reverse session. */
 class ReverseCapture(
-    private val projection: MediaProjection,
+    // Null when this object will only ever run a camera. ModeRequirements
+    // (MirrorState.kt) says camera modes need no projection consent, so
+    // nothing upstream asks for one before building a camera-only instance -
+    // makeSource() below refuses to build a ScreenSource without it, which is
+    // the only place a null actually has to be handled.
+    private val projection: MediaProjection?,
     private val connectionManager: ReverseConnectionManager,
     private val metrics: DisplayMetrics,
     private val onStopped: (String) -> Unit,
@@ -35,6 +40,20 @@ class ReverseCapture(
         const val SOURCE_SCREEN = 0
         const val SOURCE_CAMERA_FRONT = 1
         const val SOURCE_CAMERA_BACK = 2
+
+        /**
+         * Maps a wire Mode to the source vocabulary above. Null for Forward,
+         * which has no reverse source at all - callers that reach here with
+         * Forward have already mishandled it upstream (ReverseCaptureService
+         * never calls into a ReverseCapture for a Forward target; it stops
+         * one instead).
+         */
+        fun sourceForMode(mode: Int): Int? = when (mode) {
+            Protocol.MIRROR_MODE_REVERSE_SCREEN -> SOURCE_SCREEN
+            Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA -> SOURCE_CAMERA_FRONT
+            Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA -> SOURCE_CAMERA_BACK
+            else -> null
+        }
     }
 
     private data class AvcLevelLimit(val value: Int, val maxFrameMbs: Int, val maxMbsPerSecond: Int)
@@ -93,8 +112,15 @@ class ReverseCapture(
     // The camera needs a Context to reach CameraManager. Screen capture does
     // not, so a caller that only ever mirrors the screen can leave it out.
     private fun makeSource(which: Int): ReverseSource? = when (which) {
-        SOURCE_SCREEN ->
-            ScreenSource(projection, metrics.densityDpi, callbackHandler)
+        SOURCE_SCREEN -> {
+            val proj = projection
+            if (proj == null) {
+                Log.e(tag, "Screen source needs a MediaProjection - none was supplied")
+                null
+            } else {
+                ScreenSource(proj, metrics.densityDpi, callbackHandler)
+            }
+        }
         SOURCE_CAMERA_FRONT, SOURCE_CAMERA_BACK -> {
             val ctx = context
             if (ctx == null) {
@@ -114,28 +140,64 @@ class ReverseCapture(
     }
 
     /**
-     * Switches profile without tearing the mirror down first.
+     * Applies a target (mode, profile) to an already-running capture -
+     * i.e. every ReverseCaptureService.applyPlan transition except the very
+     * first start (that one has no capture object yet; see
+     * ReverseCaptureService.startFor) and any move to Forward (which stops
+     * the capture instead of asking it to become something else).
      *
-     * The obvious order - stop, then start with the new settings - leaves
-     * nothing running if the new configuration fails to build, and the service
-     * still believes it is capturing. So: prove the new profile can be chosen
-     * before touching what is on air, and if the rebuild fails anyway, come back
-     * to the profile that was working.
+     * Named and re-keyed from the reverse pipeline's previous reconfigure():
+     * that compared raw sources directly, which is exactly the "own field,
+     * own apply path" pattern the whole redesign exists to remove. This
+     * compares modes, so MirrorState's (mode, profile) pair is the one
+     * thing anything asks "did this change".
      *
-     * Returns true when the requested profile is live.
+     * [closeCameraFirst] mirrors the design doc's camera-to-camera flag but
+     * does not currently branch behaviour: stopEncoderOnly() below already
+     * closes whatever is running before startEncoder() opens the next thing
+     * for every case, not only camera-to-camera, which keeps one order
+     * instead of two (Sec4's own reasoning for camera-to-camera, generalised
+     * here). It costs a same-source profile change a session rebuild that
+     * Sec4 says should be avoidable ("the encoder is rebuilt against the
+     * same VirtualDisplay") - a known, documented gap; see the task report.
+     *
+     * Keeps reconfigure()'s shape otherwise: prove the new profile is
+     * buildable before touching anything live, and if the rebuild itself
+     * still fails, try to rebuild what was working before returning to the
+     * caller. That means a failed change is very often already restored by
+     * the time ReverseCaptureService.applyPlan gets control back and tries
+     * its own rollback - which is safe to run anyway, because re-applying an
+     * already-current (mode, profile) below is a same-state no-op.
+     *
+     * Returns true only once (toMode, toProfile) is what is actually running.
      */
-    fun reconfigure(mirrorProfile: Int, mirrorSource: Int): Boolean {
+    fun applyMode(toMode: Int, toProfile: Int, @Suppress("UNUSED_PARAMETER") closeCameraFirst: Boolean): Boolean {
         if (!running.get()) return false
-        if (mirrorProfile == appliedProfile && mirrorSource == appliedSource) return true
+        val newSource = sourceForMode(toMode) ?: run {
+            Log.e(tag, "applyMode: mode $toMode has no reverse source")
+            return false
+        }
+        if (toMode == Protocol.MIRROR_MODE_REVERSE_SCREEN && appliedSource != SOURCE_SCREEN) {
+            // A projection token cannot be reused for a second
+            // createVirtualDisplay (Sec4). Reaching here means the caller
+            // tried to switch this object to screen capture without a fresh
+            // consent grant - ReverseCaptureService.applyPlan must instead
+            // route a genuine entry into ReverseScreen through startFor()
+            // with a newly granted MediaProjection. Refuse rather than hand
+            // MediaProjection a call it will reject less legibly.
+            Log.e(tag, "applyMode: cannot switch to screen without a fresh consent token")
+            return false
+        }
+        if (newSource == appliedSource && toProfile == appliedProfile) return true
         val previousProfile = appliedProfile
         val previousSource = appliedSource
-        if (chooseEncoder(mirrorProfile) == null) {
-            Log.w(tag, "Profile $mirrorProfile unsupported - staying on $previousProfile")
+        if (chooseEncoder(toProfile) == null) {
+            Log.w(tag, "applyMode: profile $toProfile unsupported - staying on $previousProfile")
             return false
         }
         stopEncoderOnly()
-        if (startEncoder(mirrorProfile, mirrorSource, keepSession = true)) return true
-        Log.w(tag, "Profile $mirrorProfile/source $mirrorSource failed - rolling back")
+        if (startEncoder(toProfile, newSource, keepSession = true)) return true
+        Log.w(tag, "applyMode: mode $toMode/profile $toProfile failed - restoring $previousSource/$previousProfile")
         if (startEncoder(previousProfile, previousSource, keepSession = true)) return false
         // Neither works: the encoder is gone and there is nothing to fall back
         // to, so end the session rather than report a mirror that is not running.
@@ -214,7 +276,9 @@ class ReverseCapture(
             encoder = codec
 
             // targetSdk 34 requires this callback before createVirtualDisplay().
-            projection.registerCallback(projectionCallback, callbackHandler)
+            // Camera sources have no projection to register against - and per
+            // ModeRequirements need none - so this is a no-op for them.
+            projection?.registerCallback(projectionCallback, callbackHandler)
             val newSource = makeSource(mirrorSource)
                 ?: throw IllegalStateException("No source for $mirrorSource")
             if (!newSource.start(inputSurface!!, choice.width, choice.height)) {
@@ -273,12 +337,12 @@ class ReverseCapture(
         encoder = null
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
-        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        try { projection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
 
         // This is a separate socket, so the bounded control flush cannot stall pen input.
         connectionManager.stop(reasonCode, detail)
         if (stopProjection) {
-            try { projection.stop() } catch (_: Exception) {}
+            try { projection?.stop() } catch (_: Exception) {}
         }
         synchronized(csdLock) { cachedCsd = ByteArray(0) }
         Log.i(tag, "Stopped: $detail")
@@ -306,7 +370,7 @@ class ReverseCapture(
         encoder = null
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
-        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        try { projection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
         synchronized(csdLock) { cachedCsd = ByteArray(0) }
     }
 
@@ -316,14 +380,14 @@ class ReverseCapture(
         source = null
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
-        try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        try { projection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
         // During a reconfigure the caller still has a profile to fall back to,
         // so the consent and the session have to survive this failure. Ending
         // the projection here would make a rejected profile cost the user a
         // fresh Allow dialog.
         if (!keepSession) {
             running.set(false)
-            try { projection.stop() } catch (_: Exception) {}
+            try { projection?.stop() } catch (_: Exception) {}
         }
         Log.e(tag, detail)
         return false

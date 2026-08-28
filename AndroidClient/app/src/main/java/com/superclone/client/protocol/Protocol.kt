@@ -52,6 +52,21 @@ object Protocol {
     const val MIRROR_REASON_TABLET_TIMEOUT = 7
     const val MIRROR_REASON_THERMAL = 8
 
+    // Byte 13 is dual-purpose: with result=Applied/RolledBack/Stopped it is a
+    // MIRROR_REASON_* above; with result=InProgress it is one of these stages
+    // instead, so the dashboard can say what it is waiting on rather than just
+    // "working". Spec Sec3 names these six; the PC side does not render them
+    // yet (WindowsServer/Protocol.h has no equivalents as of Task 6), so an
+    // unrecognised value on that end is simply ignored today. Defined here
+    // anyway so the tablet's own progress pulses are meaningful now and need
+    // no renumbering when the dashboard catches up.
+    const val MIRROR_STAGE_AWAITING_CONSENT = 1
+    const val MIRROR_STAGE_AWAITING_PERMISSION = 2
+    const val MIRROR_STAGE_MOVING_ACTIVITY = 3
+    const val MIRROR_STAGE_OPENING_CAMERA = 4
+    const val MIRROR_STAGE_STARTING_ENCODER = 5
+    const val MIRROR_STAGE_AWAITING_USER_ACTION = 6
+
     const val MIRROR_PROTOCOL_VERSION = 2
     const val MIRROR_REQUEST_SIZE = 8
     const val MIRROR_STATUS_SIZE = 16

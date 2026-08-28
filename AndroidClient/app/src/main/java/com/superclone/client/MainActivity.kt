@@ -32,7 +32,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import com.superclone.client.connection.ConnectionManager
 import com.superclone.client.connection.ConnectionState
 import com.superclone.client.protocol.Protocol
@@ -41,7 +40,9 @@ import com.superclone.client.protocol.PairingIdentity
 import com.superclone.client.transport.Transport
 import com.superclone.client.transport.UsbAdbTransport
 import com.superclone.client.transport.WifiTransport
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
@@ -63,8 +64,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var connectionManager: ConnectionManager? = null
     private var reverseService: ReverseCaptureService? = null
     private var reverseServiceBound = false
-    private var projectionRequestPending = false
-    private var pendingProjectionResult: Pair<Int, Intent>? = null
     @Volatile private var videoDecoder: VideoDecoder? = null
     @Volatile private var surfaceActive = false
     private val decoderLock = Any()
@@ -88,70 +87,105 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != 4711) return
-        if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            if (reconfigureAfterPermission) {
-                reconfigureAfterPermission = false
-                reverseService?.reconfigure(pendingMirrorProfile, pendingMirrorSource)
-                reportMirrorStatus(reverseService?.isCapturing == true)
-            } else {
-                startPendingProjectionIfReady()
-            }
-        } else {
-            // Say so rather than leaving a request that quietly never starts.
-            // A refused switch leaves the mirror on whatever it was showing,
-            // and the PC hears the source that is actually running.
-            if (reconfigureAfterPermission) {
-                reconfigureAfterPermission = false
-                reportMirrorStatus(reverseService?.isCapturing == true)
-            } else {
-                pendingProjectionResult = null
-                connectionManager?.sendMirrorStatus(0)
-            }
-            updateMirrorUi(reverseService?.isCapturing == true, "Camera permission denied")
-        }
+        if (requestCode != CAMERA_PERMISSION_REQUEST) return
+        permissionGranted = grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED
+        permissionLatch?.countDown()
     }
 
-    // What the PC last asked for. Held here because consent is asynchronous:
-    // the request arrives, the Allow dialog goes up, and the settings have to
-    // survive until the user answers.
-    private var pendingMirrorProfile = Protocol.MIRROR_PROFILE_SMOOTH
-    private var pendingMirrorSource = ReverseCapture.SOURCE_SCREEN
-    // A source change that is waiting on the camera grant, to be applied once
-    // the user answers rather than dropped on the floor.
-    private var reconfigureAfterPermission = false
+    // ---- Synchronization for ReverseCaptureService.Listener ----------------
+    //
+    // requestUserPrerequisites()/movePlacement() run on the service's
+    // "scln-transition" background thread and must block it until the main
+    // thread has an answer - a permission result, a consent result, or
+    // onResume. runOnUiThread{} never blocks its caller, so posting the
+    // Activity-only work there and awaiting a latch here cannot deadlock
+    // against the UI thread, only time out if nobody ever answers.
+    @Volatile private var foregroundLatch: CountDownLatch? = null
+    @Volatile private var permissionLatch: CountDownLatch? = null
+    @Volatile private var permissionGranted = false
+    @Volatile private var projectionLatch: CountDownLatch? = null
+    @Volatile private var projectionGranted = false
+    // Set once, in onDestroy(), before it counts down every open latch so a
+    // blocked wait fails fast instead of sitting out its full timeout.
+    // CountDownLatch.await() returns true whenever the count reaches zero -
+    // it cannot distinguish "the user answered" from "nobody ever will
+    // again" on its own, so each awaitXxx() checks this flag explicitly
+    // after the latch resolves, rather than trusting a bare true.
+    @Volatile private var destroyed = false
 
     /**
-     * Tells the PC what the mirror is actually delivering, not what was asked
-     * of it - the encoder falls back, and the dashboard has to show the result.
+     * Blocks the calling thread until the activity is resumed, or gives up.
+     * Two phases: a short REORDER_TO_FRONT attempt first, since that alone is
+     * enough in the overwhelmingly common case; then, only if that did not
+     * land, the notification's "Continue" action fallback (spec Sec4) with a
+     * much longer wait, since from here it depends on the user noticing and
+     * tapping it rather than on Android itself.
      */
-    private fun reportMirrorStatus(active: Boolean) {
-        val service = reverseService
-        if (active && service != null) {
-            // revision/result/reason have no source of truth yet - nothing in
-            // this task tracks the PC's requested revision or judges whether a
-            // reconfigure rolled back. 0 / APPLIED / NONE are placeholders for
-            // whichever later task wires a real MirrorTracker in.
-            val mode = when (service.appliedSource) {
-                ReverseCapture.SOURCE_CAMERA_FRONT -> Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA
-                ReverseCapture.SOURCE_CAMERA_BACK -> Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA
-                else -> Protocol.MIRROR_MODE_REVERSE_SCREEN
-            }
-            connectionManager?.sendMirrorStatus(
-                revision = 0,
-                mode = mode,
-                profile = service.appliedProfile,
-                width = service.appliedWidth,
-                height = service.appliedHeight,
-                fps = service.appliedFps,
-                quarterTurns = (service.appliedRotation / 90) and 0x03,
-                result = Protocol.MIRROR_RESULT_APPLIED,
-                reason = Protocol.MIRROR_REASON_NONE,
-                unsolicited = true,
-            )
-        } else {
-            connectionManager?.sendMirrorStatus(0)
+    private fun awaitForeground(): Boolean {
+        if (activityResumed) return true
+        val latch = CountDownLatch(1)
+        foregroundLatch = latch
+        runOnUiThread { bringActivityToForeground() }
+        var arrived = try {
+            latch.await(FOREGROUND_FIRST_ATTEMPT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); false
         }
+        if (!arrived && activityResumed) arrived = true
+        if (!arrived) {
+            reverseService?.postContinueNotification()
+            arrived = try {
+                latch.await(FOREGROUND_CONTINUE_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); false
+            }
+            if (!arrived && activityResumed) arrived = true
+        }
+        foregroundLatch = null
+        if (destroyed) return false
+        if (arrived) reverseService?.clearContinueNotification()
+        return arrived
+    }
+
+    private fun awaitCameraPermission(): Boolean {
+        val latch = CountDownLatch(1)
+        permissionGranted = false
+        permissionLatch = latch
+        runOnUiThread { requestPermissions(arrayOf(android.Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST) }
+        try {
+            latch.await(CAMERA_PERMISSION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        permissionLatch = null
+        return !destroyed && permissionGranted
+    }
+
+    private fun awaitFreshProjection(): Boolean {
+        val latch = CountDownLatch(1)
+        projectionGranted = false
+        projectionLatch = latch
+        runOnUiThread {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+        }
+        try {
+            latch.await(PROJECTION_CONSENT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        projectionLatch = null
+        return !destroyed && projectionGranted
+    }
+
+    private fun stageLabel(stage: Int): String = when (stage) {
+        Protocol.MIRROR_STAGE_AWAITING_CONSENT -> "Waiting for screen-share permission..."
+        Protocol.MIRROR_STAGE_AWAITING_PERMISSION -> "Waiting for camera permission..."
+        Protocol.MIRROR_STAGE_MOVING_ACTIVITY -> "Switching..."
+        Protocol.MIRROR_STAGE_OPENING_CAMERA -> "Opening camera..."
+        Protocol.MIRROR_STAGE_STARTING_ENCODER -> "Starting..."
+        Protocol.MIRROR_STAGE_AWAITING_USER_ACTION -> "Tap Continue in the notification..."
+        else -> "Working..."
     }
 
     private val reverseServiceListener = object : ReverseCaptureService.Listener {
@@ -163,24 +197,79 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!active && detail != "Mirror off") {
                 prefs.edit().putBoolean("mirror_to_pc", false).apply()
             }
-            // Keep the PC dashboard radio in sync: report true capture state.
-            // This MUST run BEFORE any backgrounding - once moveTaskToBack fires
-            // surfaceDestroyed() may run and (previously) null the connection,
-            // so a late status send would be lost and the PC would stay at
-            // mirrorState 0 ("Waiting for the tablet").
-            reportMirrorStatus(active)
-            // "Tablet -> PC" is a pure mirror mode: while the tablet is capturing
-            // its own screen we must get the SuperClone activity out of the way so
-            // MediaProjection mirrors the real tablet UI (launcher/apps), not the
-            // PC's forward video fed back to it - that is what the PC sees and
-            // drives. The capture is owned by the foreground ReverseCaptureService,
-            // so it keeps running while this activity is backgrounded. When the
-            // mirror stops we come back to the front for normal PC -> Tablet drawing.
-            runOnUiThread {
-                if (active) moveTaskToBack(true)
-                else bringActivityToForeground()
+            if (!active) {
+                // Not every arrival here answers a specific PC revision - an
+                // unplanned capture death (consent revoked, the camera taken
+                // by another app, an unrecoverable encoder failure) reaches
+                // this exactly the same way a planned stop does. The service
+                // has already reset appliedMode to Forward by the time this
+                // runs (ReverseCaptureService.startFor's onStopped callback
+                // and stopCapture's own else-branch both do this before
+                // notifying), so this simply reports it. A planned stop also
+                // reports through onModeApplied and so sends this a second,
+                // harmless time - re-sending an unchanged state is a no-op
+                // (spec Sec3).
+                val service = reverseService
+                connectionManager?.sendMirrorStatus(
+                    revision = service?.currentRevision ?: 0,
+                    mode = service?.appliedMode ?: Protocol.MIRROR_MODE_FORWARD,
+                    profile = service?.appliedProfile ?: Protocol.MIRROR_PROFILE_SMOOTH,
+                    result = Protocol.MIRROR_RESULT_STOPPED,
+                    reason = Protocol.MIRROR_REASON_NONE,
+                    unsolicited = true,
+                )
             }
+            // Placement is no longer decided here: ReverseCaptureService.
+            // applyPlan already moved the activity to wherever the target
+            // mode's ModeRequirements says it belongs (Sec2), before ever
+            // starting or stopping capture. The old blanket "reverse means
+            // background" here predates mode-aware placement and was wrong
+            // for a camera target, which needs the foreground.
             updateMirrorUi(active, detail)
+        }
+
+        override fun onModeApplied(revision: Int, mode: Int, profile: Int, result: Int, reason: Int, unsolicited: Boolean) {
+            val service = reverseService
+            connectionManager?.sendMirrorStatus(
+                revision, mode, profile,
+                service?.appliedWidth ?: 0, service?.appliedHeight ?: 0,
+                service?.appliedFps ?: 0, (service?.appliedRotation ?: 0) / 90,
+                result, reason, unsolicited,
+            )
+        }
+
+        override fun onModeProgress(revision: Int, stage: Int, unsolicited: Boolean) {
+            val service = reverseService
+            connectionManager?.sendMirrorStatus(
+                revision, service?.appliedMode ?: Protocol.MIRROR_MODE_FORWARD,
+                service?.appliedProfile ?: Protocol.MIRROR_PROFILE_SMOOTH,
+                0, 0, 0, 0, Protocol.MIRROR_RESULT_IN_PROGRESS, stage, unsolicited,
+            )
+            updateMirrorUi(false, stageLabel(stage))
+        }
+
+        override fun requestUserPrerequisites(mode: Int): Boolean {
+            // Spec Sec4: bring the activity forward before asking for
+            // anything, regardless of where [mode] will finally want to be -
+            // the reverse order raises a dialog behind a backgrounded app.
+            if (!awaitForeground()) return false
+            val req = requirementsFor(mode)
+            if (req.needsCameraPermission &&
+                checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                if (!awaitCameraPermission()) return false
+            }
+            if (req.needsProjectionConsent && !awaitFreshProjection()) return false
+            return true
+        }
+
+        override fun movePlacement(placement: Placement): Boolean = when (placement) {
+            Placement.BACKGROUND -> {
+                runOnUiThread { if (activityResumed) moveTaskToBack(true) }
+                true
+            }
+            Placement.FOREGROUND -> awaitForeground()
         }
     }
 
@@ -189,7 +278,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             reverseService = (binder as? ReverseCaptureService.LocalBinder)?.service
             reverseServiceBound = reverseService != null
             reverseService?.setListener(reverseServiceListener)
-            startPendingProjectionIfReady()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -202,26 +290,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val capturePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        projectionRequestPending = false
         val data = result.data
         if (result.resultCode != Activity.RESULT_OK || data == null) {
-            prefs.edit().putBoolean("mirror_to_pc", false).apply()
-            // Consent was denied (possibly from a PC start request): report
-            // stopped so the dashboard radio does not stay on "Tablet -> PC".
-            connectionManager?.sendMirrorStatus(0)
-            updateMirrorUi(false, "Permission not granted")
-            return@registerForActivityResult
+            projectionGranted = false
+        } else {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            reverseService?.pendingFreshProjection = manager.getMediaProjection(result.resultCode, data)
+            projectionGranted = true
         }
-        prefs.edit().putBoolean("mirror_to_pc", true).apply()
-        pendingProjectionResult = result.resultCode to data
-        ContextCompat.startForegroundService(
-            this,
-            Intent(this, ReverseCaptureService::class.java).apply {
-                action = ReverseCaptureService.ACTION_PREPARE
-            },
-        )
-        updateMirrorUi(false, "Starting...")
-        startPendingProjectionIfReady()
+        projectionLatch?.countDown()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -439,81 +516,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
 
                 override fun onMirrorRequest(revision: Int, mode: Int, profile: Int) {
-                    // PC -> tablet request. The two paths (this and the on-screen
-                    // "Mirror to PC" toggle) are two views of the same state; both
-                    // drive the same capture start/stop.
-                    //
-                    // The wire no longer sends a separate start/stop/reconfigure
-                    // action byte: MIRROR_MODE_FORWARD means "not reverse-
-                    // capturing" and the three MIRROR_MODE_REVERSE_* values name
-                    // the source directly. Whether a reverse mode is a fresh
-                    // start or a reconfigure of an already-running mirror is
-                    // still decided from isCapturing, exactly as the old
-                    // RECONFIGURE/START branches already checked internally -
-                    // only the trigger (an explicit action byte) changed, not
-                    // that decision.
-                    runOnUiThread {
-                        pendingMirrorProfile = profile
-                        if (mode == Protocol.MIRROR_MODE_FORWARD) {
-                            val service = reverseService
-                            if (service?.isCapturing == true) {
-                                prefs.edit().putBoolean("mirror_to_pc", false).apply()
-                                // onCaptureState(false) will report status 0.
-                                service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
-                            } else {
-                                connectionManager?.sendMirrorStatus(0)
-                            }
-                            return@runOnUiThread
-                        }
-
-                        val source = when (mode) {
-                            Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA -> ReverseCapture.SOURCE_CAMERA_FRONT
-                            Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA -> ReverseCapture.SOURCE_CAMERA_BACK
-                            else -> ReverseCapture.SOURCE_SCREEN
-                        }
-                        pendingMirrorSource = source
-
-                        val service = reverseService
-                        if (service?.isCapturing == true) {
-                            // Quality or camera change on a running mirror.
-                            // This used to fall through to the stop branch,
-                            // so choosing a profile killed the mirror and
-                            // asked for consent again.
-                            //
-                            // Switching to a camera needs the runtime grant
-                            // just as much as starting on one does. Only the
-                            // start path asked for it, so picking a camera on
-                            // a running mirror failed on a missing permission
-                            // and silently rolled back to the screen - the
-                            // dashboard kept saying "screen" and never said
-                            // why. Ask, and apply the change once answered.
-                            if (!ensureCameraPermission()) {
-                                reconfigureAfterPermission = true
-                                return@runOnUiThread
-                            }
-                            service.reconfigure(profile, source)
-                            reportMirrorStatus(true)
-                        } else {
-                            // A start MUST surface the consent dialog
-                            // (mandatory per session on API 31); it cannot
-                            // start silently.
-                            if (projectionRequestPending) return@runOnUiThread
-                            // Bring the activity forward BEFORE judging
-                            // whether it is resumed. Reporting "stopped"
-                            // because the app happened to be in the
-                            // background made a PC-initiated mirror fail
-                            // for a reason the user could not see.
-                            bringActivityToForeground()
-                            if (!activityResumed) {
-                                connectionManager?.sendMirrorStatus(0)
-                                return@runOnUiThread
-                            }
-                            projectionRequestPending = true
-                            updateMirrorUi(false, "Waiting for permission...")
-                            val manager = getSystemService(MediaProjectionManager::class.java)
-                            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
-                        }
-                    }
+                    // One entry point. The service decides what the change
+                    // means and serializes it on its own transition executor;
+                    // this only forwards - see ReverseCaptureService.applyPlan
+                    // for the state machine this used to hold inline.
+                    reverseService?.requestMode(revision, mode, profile)
+                        ?: connectionManager?.sendMirrorStatus(
+                            revision, Protocol.MIRROR_MODE_FORWARD,
+                            profile, 0, 0, 0, 0,
+                            Protocol.MIRROR_RESULT_STOPPED,
+                            Protocol.MIRROR_REASON_ACTIVITY_UNAVAILABLE, false)
                 }
             })
         connectionManager = manager
@@ -546,6 +558,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        // Wakes whichever of awaitForeground()'s two phases is currently
+        // waiting - the initial REORDER_TO_FRONT attempt, or the longer wait
+        // after the notification's "Continue" action was posted.
+        foregroundLatch?.countDown()
+        reverseService?.clearContinueNotification()
     }
 
     override fun onPause() {
@@ -570,6 +587,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (isFinishing) {
             reverseService?.stopCapture(Protocol.REV_STOP_ACTIVITY, "Tablet client closed")
         }
+        // Nothing will ever answer these callbacks again - wake whichever of
+        // requestUserPrerequisites()/movePlacement() is blocked waiting on
+        // this activity so it fails fast rather than sitting out its full
+        // (up to two-minute) timeout for no reason. `destroyed` must be set
+        // before counting down: CountDownLatch.await() returning true only
+        // means the count reached zero, not that anyone answered, and each
+        // awaitXxx() consults this flag to tell the two apart.
+        destroyed = true
+        foregroundLatch?.countDown()
+        permissionLatch?.countDown()
+        projectionLatch?.countDown()
         reverseService?.setListener(null)
         if (reverseServiceBound) {
             try { unbindService(reverseServiceConnection) } catch (_: Exception) {}
@@ -908,52 +936,28 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         root.addView(selector, layout)
     }
 
-    private fun toggleMirrorToPc() {
-        if (projectionRequestPending) return
-        val service = reverseService
-        if (service?.isCapturing == true) {
-            prefs.edit().putBoolean("mirror_to_pc", false).apply()
-            service.stopCapture(Protocol.REV_STOP_USER, "Stopped from Mirror to PC toggle")
-            return
-        }
-        projectionRequestPending = true
-        updateMirrorUi(false, "Waiting for permission...")
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
-    }
-
     /**
-     * Camera capture needs a runtime grant that screen capture does not. Asked
-     * for only when a camera source is actually chosen, so someone who never
-     * uses the feature is never prompted.
+     * The on-screen toggle and a PC request are two views of the same state,
+     * and both now drive it through the identical path: requestMode() on the
+     * service's serialized executor. This used to call startCapture()/
+     * stopCapture() directly on the UI thread - a second, unserialized entry
+     * point into exactly the resource this whole redesign exists to
+     * serialize, and a tap here while a PC-driven transition was executing
+     * could have raced it.
+     *
+     * There is no PC revision to answer, so this reuses the tablet's own
+     * last-known revision (spec Sec1: revisions belong to the PC) and marks
+     * the result unsolicited, which is accepted unconditionally on the wire
+     * rather than compared against a pending revision (spec Sec6).
      */
-    private fun ensureCameraPermission(): Boolean {
-        if (pendingMirrorSource == ReverseCapture.SOURCE_SCREEN) return true
-        val granted = checkSelfPermission(android.Manifest.permission.CAMERA) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            // While mirroring, this activity has deliberately stepped aside so
-            // the tablet's own screen is what gets captured. A permission dialog
-            // asked for from back there is not something the user can answer, so
-            // come forward first - the same thing the projection consent does.
-            bringActivityToForeground()
-            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 4711)
-        }
-        return granted
-    }
-
-    private fun startPendingProjectionIfReady() {
+    private fun toggleMirrorToPc() {
         val service = reverseService ?: return
-        val pending = pendingProjectionResult ?: return
-        if (!ensureCameraPermission()) return   // retried once the grant lands
-        pendingProjectionResult = null
-        val started = service.startCapture(
-            pending.first, pending.second, pendingMirrorProfile, pendingMirrorSource,
-        )
-        if (!started) {
-            prefs.edit().putBoolean("mirror_to_pc", false).apply()
-            updateMirrorUi(false, "Capture failed")
+        val targetMode = if (service.appliedMode != Protocol.MIRROR_MODE_FORWARD) {
+            Protocol.MIRROR_MODE_FORWARD
+        } else {
+            Protocol.MIRROR_MODE_REVERSE_SCREEN
         }
+        service.requestMode(service.currentRevision, targetMode, service.appliedProfile, unsolicited = true)
     }
 
     private fun updateMirrorUi(active: Boolean, detail: String) {
@@ -1008,5 +1012,30 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    companion object {
+        private const val CAMERA_PERMISSION_REQUEST = 4711
+
+        // How long awaitForeground() waits on each of its two phases. The
+        // first is a plain REORDER_TO_FRONT attempt, which normally lands in
+        // well under a second; the second only runs once the notification's
+        // "Continue" action has been posted, so it has to allow for a human
+        // actually noticing and tapping it, not just Android processing an
+        // intent. Neither number comes from the spec, which states the
+        // requirement (bounded, not indefinite) without naming one - chosen
+        // to be generous enough that a real device is never cut off
+        // mid-permission-dialog, while still resolving a genuinely stuck
+        // transition in well under the PC's own patience for a "reconnecting"
+        // mirror.
+        private const val FOREGROUND_FIRST_ATTEMPT_MS = 4_000L
+        private const val FOREGROUND_CONTINUE_WAIT_MS = 55_000L
+
+        // Camera permission is one dialog tap; MediaProjection consent is the
+        // same, but people read it before tapping Allow more often than a
+        // camera prompt, and Sec3 explicitly expects it can stay open "for a
+        // minute" without the tablet giving up - hence the wider bound.
+        private const val CAMERA_PERMISSION_TIMEOUT_MS = 60_000L
+        private const val PROJECTION_CONSENT_TIMEOUT_MS = 120_000L
     }
 }
