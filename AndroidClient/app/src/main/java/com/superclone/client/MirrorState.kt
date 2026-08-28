@@ -139,3 +139,30 @@ fun planTransition(fromMode: Int, fromProfile: Int, toMode: Int, toProfile: Int)
 
     return TransitionPlan(tearDown, bringUp, closeCameraFirst = isCamera(fromMode) && isCamera(toMode))
 }
+
+/**
+ * Quarter turns the PC must apply to a camera's frames.
+ *
+ * The familiar Camera2 formulas answer a different question - how to show a
+ * preview on the device's own screen - and using them here produced a picture
+ * exactly 180 degrees out. This is anchored to that measurement instead: back
+ * camera, sensor 90, device at ROTATION_90, correct answer 180 - which is what
+ * `sensorOrientation + deviceRotationDegrees` gives.
+ *
+ * `deviceRotationDegrees` follows the `Display.getRotation()` convention,
+ * measured anticlockwise from the device's natural orientation. An
+ * OrientationEventListener reports clockwise degrees and must be converted
+ * before it reaches here - changing the source without changing the sense is
+ * what made an earlier fix change nothing at all.
+ *
+ * The front sensor is mirrored, so it does not just swap which term is
+ * subtracted - the whole correction runs the other way. Negating the sum
+ * (rather than negating one term of it) is what keeps a diagonal case, sensor
+ * and device 180 degrees apart, from landing on the same answer for both
+ * cameras: only the sum's sign flip tells them apart.
+ */
+fun cameraQuarterTurns(sensorOrientation: Int, deviceRotationDegrees: Int, isFront: Boolean): Int {
+    val sum = (sensorOrientation + deviceRotationDegrees) % 360
+    val degrees = if (isFront) (360 - sum) % 360 else sum
+    return (degrees / 90) % 4
+}

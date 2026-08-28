@@ -229,11 +229,11 @@ class CameraSource(
         // The front camera keeps the opposite sign, which is the half of this
         // still to be confirmed by eye: it predicts 0 where the old formula
         // predicted 180, so one look at the front camera settles it.
-        sensorRotation = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (sensorOrientation - deviceDegrees + 360) % 360
-        } else {
-            (sensorOrientation + deviceDegrees) % 360
-        }
+        sensorRotation = cameraQuarterTurns(
+            sensorOrientation = sensorOrientation,
+            deviceRotationDegrees = deviceDegrees,
+            isFront = facing == CameraCharacteristics.LENS_FACING_FRONT,
+        ) * 90
         Log.i(
             tag,
             "Requested ${width}x$height, using camera size ${chosen.width}x${chosen.height}, " +
