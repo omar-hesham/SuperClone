@@ -196,11 +196,17 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
     hr = m_pDeviceManager->ResetDevice(pDevice, m_ResetToken);
     if (FAILED(hr)) {
         std::cerr << "[encoder] DXGI manager ResetDevice failed: 0x" << std::hex << hr << std::endl;
+        // Everything acquired above has to go back on the way out. Returning
+        // straight from here left the DXGI manager alive for the process's
+        // lifetime, because Initialize's failure path never calls Cleanup and
+        // neither does the caller that falls back to the test pattern.
+        Cleanup();
         return false;
     }
 
     if (!CreateVideoProcessor(pDevice)) {
         std::cerr << "[encoder] D3D11 video processor unavailable" << std::endl;
+        Cleanup();
         return false;
     }
 

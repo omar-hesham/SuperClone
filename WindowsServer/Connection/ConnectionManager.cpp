@@ -151,12 +151,22 @@ void ConnectionManager::WifiRebindLoop() {
         for (int i = 0; i < 30 && m_Running.load(); ++i) Sleep(100);
         if (!m_Running.load()) break;
 
-        std::lock_guard<std::mutex> lock(m_WifiRebindMutex);
-        if (m_WifiListen != INVALID_SOCKET) continue; // already up
+        // Creating a listener can block, so do it outside the lock. Holding
+        // m_WifiRebindMutex across a bind meant AcceptLoop - which takes the
+        // same lock to retire a dead listener - waited on it for no reason.
+        {
+            std::lock_guard<std::mutex> lock(m_WifiRebindMutex);
+            if (m_WifiListen != INVALID_SOCKET) continue; // already up
+        }
 
         uint16_t wifiActual = 0;
         SOCKET s = CreateListener("0.0.0.0", m_Config.wifiPort, wifiActual, /*exclusive=*/false);
         if (s == INVALID_SOCKET) continue;
+
+        std::lock_guard<std::mutex> lock(m_WifiRebindMutex);
+        // Re-check: the listener may have come back while we were binding, in
+        // which case ours is the spare and has to go.
+        if (m_WifiListen != INVALID_SOCKET) { closesocket(s); continue; }
 
         m_WifiListen = s;
         // An old accept thread (if any) has already exited by the time we get
