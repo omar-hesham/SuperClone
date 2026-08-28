@@ -155,11 +155,16 @@ fun planTransition(fromMode: Int, fromProfile: Int, toMode: Int, toProfile: Int)
  * before it reaches here - changing the source without changing the sense is
  * what made an earlier fix change nothing at all.
  *
- * The front sensor is mirrored, so it does not just swap which term is
- * subtracted - the whole correction runs the other way. Negating the sum
- * (rather than negating one term of it) is what keeps a diagonal case, sensor
- * and device 180 degrees apart, from landing on the same answer for both
- * cameras: only the sum's sign flip tells them apart.
+ * The front sensor is mirrored, so the reasoning is that it does not just
+ * swap which term is subtracted - the whole correction should run the other
+ * way. Negating the sum (rather than negating one term of it) is what keeps a
+ * diagonal case, sensor and device 180 degrees apart, from landing on the
+ * same answer for both cameras: only the sum's sign flip tells them apart.
+ *
+ * Unlike the back-camera branch above, this is arithmetic consistency, not a
+ * device measurement - nobody has held this tablet's front camera up and
+ * looked. If it turns out wrong by eye, this branch is what changes; the
+ * measured back-camera branch does not.
  */
 fun cameraQuarterTurns(sensorOrientation: Int, deviceRotationDegrees: Int, isFront: Boolean): Int {
     val sum = (sensorOrientation + deviceRotationDegrees) % 360
