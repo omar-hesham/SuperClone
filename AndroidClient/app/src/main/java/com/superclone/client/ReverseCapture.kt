@@ -72,7 +72,7 @@ class ReverseCapture(
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return false
         stopRequested.set(false)
-        val choice = chooseEncoder() ?: return failStart("No AVC surface encoder supports 30 fps")
+        val choice = chooseEncoder() ?: return failStart("No AVC surface encoder supports 30/60 fps")
         val codec = try {
             MediaCodec.createByCodecName(choice.name)
         } catch (e: Exception) {
@@ -95,7 +95,7 @@ class ReverseCapture(
                 setInteger(MediaFormat.KEY_PROFILE, choice.profile)
                 setInteger(MediaFormat.KEY_LEVEL, choice.level)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setFloat("max-fps-to-encoder", 30f)
+                    setFloat("max-fps-to-encoder", choice.fps.toFloat())
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -325,12 +325,16 @@ class ReverseCapture(
             val caps = try { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) } catch (_: Exception) { continue }
             if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
             val video = caps.videoCapabilities
+            // Prefer 60 fps, fall back to 30 if the codec can't sustain it at this size.
+            val candidateRates = doubleArrayOf(60.0, 30.0)
             for ((candidateWidth, candidateHeight) in sizes) {
                 val width = candidateWidth / video.widthAlignment * video.widthAlignment
                 val height = candidateHeight / video.heightAlignment * video.heightAlignment
-                if (!video.areSizeAndRateSupported(width, height, 30.0)) continue
+                val fps = candidateRates.firstOrNull { rate ->
+                    video.areSizeAndRateSupported(width, height, rate)
+                }?.toInt() ?: continue
                 val mbFrame = ((width + 15) / 16) * ((height + 15) / 16)
-                val mbSecond = mbFrame * 30
+                val mbSecond = mbFrame * fps
                 val supported = caps.profileLevels.toList()
                 var chosenProfile = 0
                 var chosenLevel = 0
@@ -351,11 +355,14 @@ class ReverseCapture(
                     }
                 }
                 if (chosenLevel == 0) continue
-                val bitrate = 10_000_000.coerceIn(
+                // ~10 Mbit at 30 fps; roughly double to ~17 Mbit at 60 fps for clean
+                // motion, still CBR, still clamped to the codec's bitrate range.
+                val targetBitrate = if (fps >= 60) 17_000_000 else 10_000_000
+                val bitrate = targetBitrate.coerceIn(
                     video.bitrateRange.lower,
                     video.bitrateRange.upper,
                 )
-                return EncoderChoice(info.name, width, height, 30, bitrate, chosenProfile, chosenLevel)
+                return EncoderChoice(info.name, width, height, fps, bitrate, chosenProfile, chosenLevel)
             }
         }
         return null
