@@ -207,13 +207,19 @@ void DrawStatus(HWND hwnd, HDC dc) {
         //
         // Availability, not a setting: a camera image is not the tablet's
         // screen, so a pointer aimed at it has nothing to mean.
-        const bool controllable = appliedMode == MIRROR_MODE_REVERSE_SCREEN;
+        // Two things can withhold control, and they are not the same thing to a
+        // user: a camera image has nothing to point at, while Wi-Fi cannot
+        // carry control at all because adb needs USB. Saying which one applies
+        // is the difference between a limitation and a fault.
+        const bool onUsb = transport == "USB";
+        const bool controllable = onUsb && appliedMode == MIRROR_MODE_REVERSE_SCREEN;
         std::wstring showing =
             appliedMode == MIRROR_MODE_REVERSE_FRONT_CAMERA ? L"Tablet front camera"
           : appliedMode == MIRROR_MODE_REVERSE_BACK_CAMERA  ? L"Tablet back camera"
                                                             : L"Tablet screen";
         showing += controllable ? L" -> PC  (mouse + keyboard)"
-                                : L" -> PC  (no control)";
+                 : !onUsb       ? L" -> PC  (control needs USB)"
+                                : L" -> PC  (no control with a camera)";
         line(L"Showing", showing);
     } else {
         const std::string showing = s.GetText(&s.showingTarget);

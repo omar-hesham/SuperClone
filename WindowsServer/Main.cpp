@@ -815,6 +815,8 @@ int main(int argc, char* argv[]) {
     // Control-channel start is expensive and can fail repeatedly; these pace it.
     auto controlRetryAt = std::chrono::steady_clock::now();
     int controlFailures = 0;
+    // Says the Wi-Fi limitation once per transport change, not once per frame.
+    bool controlWifiNoted = false;
 
     auto revStatWindowStart = std::chrono::steady_clock::now();
     while (g_Running) {
@@ -884,7 +886,23 @@ int main(int argc, char* argv[]) {
         // tablet unresponsive for two minutes until it was unplugged. The retry
         // now backs off, so a failing device is a slow warning rather than a
         // denial of service against the thing we are trying to talk to.
-        if (reverseConnected && !liveControlStarted
+        // Control rides on adb, and adb rides on USB. When the link falls back
+        // to Wi-Fi the mirror keeps working and control cannot, so attempting
+        // it is not merely futile - it is what turned a pulled cable into 576
+        // failed pushes. Ask the transport before spending anything.
+        //
+        // This is the architectural limit recorded in the decision document:
+        // control over Wi-Fi would need an accessibility service, deliberately
+        // deferred. What was missing was saying so instead of trying forever.
+        const bool controlPossible = Status().GetText(&Status().transport) == "USB";
+        if (reverseConnected && !controlPossible && !controlWifiNoted) {
+            controlWifiNoted = true;
+            std::cout << "[control] not available over Wi-Fi - connect USB for "
+                         "mouse and keyboard" << std::endl;
+        }
+        if (controlPossible) controlWifiNoted = false;
+
+        if (reverseConnected && controlPossible && !liveControlStarted
             && std::chrono::steady_clock::now() >= controlRetryAt) {
             std::wstring adbPath = adbMgr.AdbPath();
             if (!adbPath.empty()) {
