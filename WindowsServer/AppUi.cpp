@@ -415,9 +415,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Status().desiredProfile.store(
                 id == kIdMq60 ? MIRROR_PROFILE_SMOOTH
                 : id == kIdMqSharp ? MIRROR_PROFILE_SHARP : MIRROR_PROFILE_MAX);
-            // A profile change is a transition in its own right, so it is
-            // requested the same way a mode change is.
-            Status().modeRequest.store(Status().desiredMode.load());
+            // A profile change is a real transition only while a Reverse*
+            // mode is actually running an encoder to rebuild - spec Sec1:
+            // while the mode is Forward, Profile "is a stored preference
+            // rather than a description of anything." Sending a request
+            // unconditionally used to reach the tablet's
+            // planTransition(Forward, p1, Forward, p2), which still returns
+            // {ENCODER},{ENCODER} - it keys on the (mode, profile) pair on
+            // purpose, which is what keeps a same-mode profile change
+            // working on every *reverse* mode (do not lose that: it is the
+            // original "quality honoured on start, ignored on change" bug)
+            // - and the tablet ran a real transition for it: movePlacement
+            // to the foreground, stopCapture, stopSelf, all for a setting
+            // nothing was doing anything with. Gating the request on the
+            // current mode keeps the pair-keyed transition for every
+            // reverse mode while exempting Forward, where the new profile
+            // is only ever stored below, to be picked up the next time a
+            // reverse mode actually starts.
+            if (Status().desiredMode.load() != MIRROR_MODE_FORWARD) {
+                Status().modeRequest.store(Status().desiredMode.load());
+            }
             Status().applyRequested.store(true);
         } else if (id == kIdHide) {
             ShowWindow(hwnd, SW_HIDE);
