@@ -1,7 +1,5 @@
 package com.superclone.client
 
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -25,6 +23,7 @@ class ReverseCapture(
     private val connectionManager: ReverseConnectionManager,
     private val metrics: DisplayMetrics,
     private val onStopped: (String) -> Unit,
+    private val context: android.content.Context? = null,
 ) {
     private data class AvcLevelLimit(val value: Int, val maxFrameMbs: Int, val maxMbsPerSecond: Int)
     private data class EncoderChoice(
@@ -47,7 +46,6 @@ class ReverseCapture(
     private var handledGeneration = -1
 
     private var encoder: MediaCodec? = null
-    private var virtualDisplay: VirtualDisplay? = null
     private var inputSurface: Surface? = null
     private var drainThread: Thread? = null
 
@@ -70,9 +68,36 @@ class ReverseCapture(
 
     /** The profile and source actually running, for the status the PC believes. */
     @Volatile var appliedProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH; private set
+    @Volatile var appliedSource: Int = Protocol.MIRROR_SRC_SCREEN; private set
     @Volatile var appliedWidth: Int = 0; private set
     @Volatile var appliedHeight: Int = 0; private set
     @Volatile var appliedFps: Int = 0; private set
+
+    private var source: ReverseSource? = null
+
+    // The camera needs a Context to reach CameraManager. Screen capture does
+    // not, so a caller that only ever mirrors the screen can leave it out.
+    private fun makeSource(which: Int): ReverseSource? = when (which) {
+        Protocol.MIRROR_SRC_SCREEN ->
+            ScreenSource(projection, metrics.densityDpi, callbackHandler)
+        Protocol.MIRROR_SRC_CAMERA_FRONT, Protocol.MIRROR_SRC_CAMERA_BACK -> {
+            val ctx = context
+            if (ctx == null) {
+                Log.e(tag, "Camera source needs a Context - none was supplied")
+                null
+            } else {
+                CameraSource(
+                    ctx,
+                    if (which == Protocol.MIRROR_SRC_CAMERA_FRONT)
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
+                    else
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK,
+                    callbackHandler,
+                )
+            }
+        }
+        else -> null
+    }
 
     /**
      * Switches profile without tearing the mirror down first.
@@ -85,18 +110,19 @@ class ReverseCapture(
      *
      * Returns true when the requested profile is live.
      */
-    fun reconfigure(mirrorProfile: Int): Boolean {
+    fun reconfigure(mirrorProfile: Int, mirrorSource: Int): Boolean {
         if (!running.get()) return false
-        if (mirrorProfile == appliedProfile) return true
-        val previous = appliedProfile
+        if (mirrorProfile == appliedProfile && mirrorSource == appliedSource) return true
+        val previousProfile = appliedProfile
+        val previousSource = appliedSource
         if (chooseEncoder(mirrorProfile) == null) {
-            Log.w(tag, "Profile $mirrorProfile unsupported - staying on $previous")
+            Log.w(tag, "Profile $mirrorProfile unsupported - staying on $previousProfile")
             return false
         }
         stopEncoderOnly()
-        if (startEncoder(mirrorProfile, keepSession = true)) return true
-        Log.w(tag, "Profile $mirrorProfile failed to start - rolling back to $previous")
-        if (startEncoder(previous, keepSession = true)) return false
+        if (startEncoder(mirrorProfile, mirrorSource, keepSession = true)) return true
+        Log.w(tag, "Profile $mirrorProfile/source $mirrorSource failed - rolling back")
+        if (startEncoder(previousProfile, previousSource, keepSession = true)) return false
         // Neither works: the encoder is gone and there is nothing to fall back
         // to, so end the session rather than report a mirror that is not running.
         stop(Protocol.REV_STOP_CAPTURE_ERROR, "Encoder could not be rebuilt")
@@ -104,16 +130,23 @@ class ReverseCapture(
     }
 
     /** Returns true only after encoder, callback, and VirtualDisplay are live. */
-    fun start(mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH): Boolean {
+    fun start(
+        mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
+        mirrorSource: Int = Protocol.MIRROR_SRC_SCREEN,
+    ): Boolean {
         if (!running.compareAndSet(false, true)) return false
         stopRequested.set(false)
-        return startEncoder(mirrorProfile)
+        return startEncoder(mirrorProfile, mirrorSource)
     }
 
     // `keepSession` is set while reconfiguring: a profile that fails to build
     // must not take the user's consent and the network session down with it,
     // because the caller is about to try the profile that was working.
-    private fun startEncoder(mirrorProfile: Int, keepSession: Boolean = false): Boolean {
+    private fun startEncoder(
+        mirrorProfile: Int,
+        mirrorSource: Int,
+        keepSession: Boolean = false,
+    ): Boolean {
         stopRequested.set(false)
         val choice = chooseEncoder(mirrorProfile)
             ?: return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
@@ -157,16 +190,13 @@ class ReverseCapture(
 
             // targetSdk 34 requires this callback before createVirtualDisplay().
             projection.registerCallback(projectionCallback, callbackHandler)
-            virtualDisplay = projection.createVirtualDisplay(
-                "SuperClone-Reverse",
-                choice.width,
-                choice.height,
-                metrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                inputSurface,
-                null,
-                callbackHandler,
-            ) ?: throw IllegalStateException("createVirtualDisplay returned null")
+            val newSource = makeSource(mirrorSource)
+                ?: throw IllegalStateException("No source for $mirrorSource")
+            if (!newSource.start(inputSurface!!, choice.width, choice.height)) {
+                throw IllegalStateException("${newSource.label} source failed to start")
+            }
+            source = newSource
+            appliedSource = mirrorSource
 
             drainThread = Thread({ drainLoop(codec) }, "scln-reverse-encoder-drain").apply {
                 isDaemon = true
@@ -202,8 +232,8 @@ class ReverseCapture(
             Thread.currentThread().interrupt()
         }
         drainThread = null
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
+        try { source?.stop() } catch (_: Exception) {}
+        source = null
         try { encoder?.stop() } catch (_: Exception) {}
         try { encoder?.release() } catch (_: Exception) {}
         encoder = null
@@ -235,8 +265,8 @@ class ReverseCapture(
             Thread.currentThread().interrupt()
         }
         drainThread = null
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
+        try { source?.stop() } catch (_: Exception) {}
+        source = null
         try { encoder?.stop() } catch (_: Exception) {}
         try { encoder?.release() } catch (_: Exception) {}
         encoder = null
@@ -248,8 +278,8 @@ class ReverseCapture(
 
     private fun failStart(detail: String, keepSession: Boolean = false): Boolean {
         stopRequested.set(true)
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
+        try { source?.stop() } catch (_: Exception) {}
+        source = null
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
         try { projection.unregisterCallback(projectionCallback) } catch (_: Exception) {}

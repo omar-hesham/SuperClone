@@ -49,7 +49,27 @@ class ReverseCaptureService : Service() {
         value?.onCaptureState(isCapturing, if (isCapturing) "Mirror active" else "Mirror off")
     }
 
-    fun startCapture(resultCode: Int, data: Intent): Boolean {
+    /** What the mirror is currently delivering, for the status the PC believes. */
+    val appliedProfile: Int get() = capture?.appliedProfile ?: Protocol.MIRROR_PROFILE_SMOOTH
+    val appliedSource: Int get() = capture?.appliedSource ?: Protocol.MIRROR_SRC_SCREEN
+    val appliedWidth: Int get() = capture?.appliedWidth ?: 0
+    val appliedHeight: Int get() = capture?.appliedHeight ?: 0
+    val appliedFps: Int get() = capture?.appliedFps ?: 0
+
+    /**
+     * Changes quality or capture source on a running mirror. Returns false if
+     * nothing is running or the new configuration could not be applied - the
+     * caller reports what is actually live, not what was asked for.
+     */
+    fun reconfigure(mirrorProfile: Int, mirrorSource: Int): Boolean =
+        capture?.reconfigure(mirrorProfile, mirrorSource) ?: false
+
+    fun startCapture(
+        resultCode: Int,
+        data: Intent,
+        mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
+        mirrorSource: Int = Protocol.MIRROR_SRC_SCREEN,
+    ): Boolean {
         if (isCapturing) return true
         if (resultCode != Activity.RESULT_OK) return false
         ensureForeground()
@@ -84,14 +104,18 @@ class ReverseCaptureService : Service() {
             projection,
             manager,
             resources.displayMetrics,
-        ) { detail ->
-            capture = null
-            connectionManager = null
-            listener?.onCaptureState(false, detail)
-            finishForeground()
-        }
+            onStopped = { detail ->
+                capture = null
+                connectionManager = null
+                listener?.onCaptureState(false, detail)
+                finishForeground()
+            },
+            // The camera source reaches CameraManager through this; the service
+            // outlives the activity, so it is the right Context to hand over.
+            context = applicationContext,
+        )
         capture = candidate
-        if (!candidate.start()) {
+        if (!candidate.start(mirrorProfile, mirrorSource)) {
             capture = null
             manager.stop(Protocol.REV_STOP_CAPTURE_ERROR, "Reverse capture failed to start")
             connectionManager = null

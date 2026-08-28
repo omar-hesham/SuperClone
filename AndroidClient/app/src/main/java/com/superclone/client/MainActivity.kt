@@ -82,6 +82,49 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Thread(r, "scln-teardown").apply { isDaemon = true }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 4711) return
+        if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            startPendingProjectionIfReady()
+        } else {
+            // Say so rather than leaving a request that quietly never starts.
+            pendingProjectionResult = null
+            connectionManager?.sendMirrorStatus(0)
+            updateMirrorUi(false, "Camera permission denied")
+        }
+    }
+
+    // What the PC last asked for. Held here because consent is asynchronous:
+    // the request arrives, the Allow dialog goes up, and the settings have to
+    // survive until the user answers.
+    private var pendingMirrorProfile = Protocol.MIRROR_PROFILE_SMOOTH
+    private var pendingMirrorSource = Protocol.MIRROR_SRC_SCREEN
+
+    /**
+     * Tells the PC what the mirror is actually delivering, not what was asked
+     * of it - the encoder falls back, and the dashboard has to show the result.
+     */
+    private fun reportMirrorStatus(active: Boolean) {
+        val service = reverseService
+        if (active && service != null) {
+            connectionManager?.sendMirrorStatus(
+                1,
+                service.appliedSource,
+                service.appliedProfile,
+                service.appliedWidth,
+                service.appliedHeight,
+                service.appliedFps,
+            )
+        } else {
+            connectionManager?.sendMirrorStatus(0)
+        }
+    }
+
     private val reverseServiceListener = object : ReverseCaptureService.Listener {
         override fun onCaptureState(active: Boolean, detail: String) {
             // Track mirror state first: surfaceDestroyed() consults this to
@@ -96,7 +139,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             // surfaceDestroyed() may run and (previously) null the connection,
             // so a late status send would be lost and the PC would stay at
             // mirrorState 0 ("Waiting for the tablet").
-            connectionManager?.sendMirrorStatus(if (active) 1 else 0)
+            reportMirrorStatus(active)
             // "Tablet -> PC" is a pure mirror mode: while the tablet is capturing
             // its own screen we must get the SuperClone activity out of the way so
             // MediaProjection mirrors the real tablet UI (launcher/apps), not the
@@ -366,35 +409,60 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
 
-                override fun onMirrorRequest(start: Int) {
-                    // PC -> tablet direction request. The two paths (this and the
-                    // on-screen "Mirror to PC" toggle) are two views of the same
-                    // state; both drive the same capture start/stop.
+                override fun onMirrorRequest(action: Int, source: Int, profile: Int) {
+                    // PC -> tablet request. The two paths (this and the on-screen
+                    // "Mirror to PC" toggle) are two views of the same state; both
+                    // drive the same capture start/stop.
                     runOnUiThread {
-                        if (start == 1) {
-                            // A start request MUST surface the consent dialog
-                            // (mandatory per session on API 31); it cannot start
-                            // silently. If we cannot bring the activity forward
-                            // to show it, report stopped so the PC never falsely
-                            // shows the mirror as on.
-                            if (reverseService?.isCapturing == true || projectionRequestPending) return@runOnUiThread
-                            if (!activityResumed) {
-                                connectionManager?.sendMirrorStatus(0)
-                                return@runOnUiThread
+                        pendingMirrorProfile = profile
+                        pendingMirrorSource = source
+                        when (action) {
+                            Protocol.MIRROR_RECONFIGURE -> {
+                                // Quality or camera change on a running mirror.
+                                // This used to fall through to the stop branch,
+                                // so choosing a profile killed the mirror and
+                                // asked for consent again.
+                                val service = reverseService
+                                if (service?.isCapturing != true) {
+                                    connectionManager?.sendMirrorStatus(0)
+                                    return@runOnUiThread
+                                }
+                                service.reconfigure(profile, source)
+                                reportMirrorStatus(true)
                             }
-                            bringActivityToForeground()
-                            projectionRequestPending = true
-                            updateMirrorUi(false, "Waiting for permission...")
-                            val manager = getSystemService(MediaProjectionManager::class.java)
-                            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
-                        } else {
-                            val service = reverseService
-                            if (service?.isCapturing == true) {
-                                prefs.edit().putBoolean("mirror_to_pc", false).apply()
-                                // onCaptureState(false) will report status 0.
-                                service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
-                            } else {
-                                connectionManager?.sendMirrorStatus(0)
+
+                            Protocol.MIRROR_START -> {
+                                // A start MUST surface the consent dialog
+                                // (mandatory per session on API 31); it cannot
+                                // start silently.
+                                if (reverseService?.isCapturing == true || projectionRequestPending) {
+                                    return@runOnUiThread
+                                }
+                                // Bring the activity forward BEFORE judging
+                                // whether it is resumed. Reporting "stopped"
+                                // because the app happened to be in the
+                                // background made a PC-initiated mirror fail
+                                // for a reason the user could not see.
+                                bringActivityToForeground()
+                                if (!activityResumed) {
+                                    connectionManager?.sendMirrorStatus(0)
+                                    return@runOnUiThread
+                                }
+                                projectionRequestPending = true
+                                updateMirrorUi(false, "Waiting for permission...")
+                                val manager = getSystemService(MediaProjectionManager::class.java)
+                                capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+                            }
+
+                            else -> {
+                                val service = reverseService
+                                if (service?.isCapturing == true) {
+                                    prefs.edit().putBoolean("mirror_to_pc", false).apply()
+                                    // onCaptureState(false) will report status 0.
+                                    service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
+                                } else {
+                                    connectionManager?.sendMirrorStatus(0)
+                                }
                             }
                         }
                     }
@@ -806,11 +874,27 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
     }
 
+    /**
+     * Camera capture needs a runtime grant that screen capture does not. Asked
+     * for only when a camera source is actually chosen, so someone who never
+     * uses the feature is never prompted.
+     */
+    private fun ensureCameraPermission(): Boolean {
+        if (pendingMirrorSource == Protocol.MIRROR_SRC_SCREEN) return true
+        val granted = checkSelfPermission(android.Manifest.permission.CAMERA) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 4711)
+        return granted
+    }
+
     private fun startPendingProjectionIfReady() {
         val service = reverseService ?: return
         val pending = pendingProjectionResult ?: return
+        if (!ensureCameraPermission()) return   // retried once the grant lands
         pendingProjectionResult = null
-        val started = service.startCapture(pending.first, pending.second)
+        val started = service.startCapture(
+            pending.first, pending.second, pendingMirrorProfile, pendingMirrorSource,
+        )
         if (!started) {
             prefs.edit().putBoolean("mirror_to_pc", false).apply()
             updateMirrorUi(false, "Capture failed")

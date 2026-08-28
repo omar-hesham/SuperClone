@@ -4,6 +4,7 @@ import android.util.Log
 import com.superclone.client.protocol.ProtocolSession
 import com.superclone.client.protocol.InputSample
 import com.superclone.client.protocol.PairingIdentity
+import com.superclone.client.protocol.Protocol
 import com.superclone.client.transport.Transport
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -26,7 +27,7 @@ class ConnectionManager(
         fun onState(state: ConnectionState, detail: String)
         fun onConnected(transportName: String, width: Int, height: Int, fps: Int, codec: Int)
         fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray)
-        fun onMirrorRequest(start: Int)
+        fun onMirrorRequest(action: Int, source: Int, profile: Int)
     }
 
     private val tag = "SuperClone_ConnMgr"
@@ -60,8 +61,16 @@ class ConnectionManager(
         session?.takeIf { it.isAlive }?.sendDisplaySelection(target)
     }
 
-    fun sendMirrorStatus(state: Int) {
-        session?.takeIf { it.isAlive }?.sendMirrorStatus(state)
+    fun sendMirrorStatus(
+        state: Int,
+        source: Int = Protocol.MIRROR_SRC_SCREEN,
+        profile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
+        width: Int = 0,
+        height: Int = 0,
+        fps: Int = 0,
+    ) {
+        session?.takeIf { it.isAlive }
+            ?.sendMirrorStatus(state, source, profile, width, height, fps)
     }
 
     private fun loop() {
@@ -90,7 +99,7 @@ class ConnectionManager(
 
                 val s = ProtocolSession(socket, pairingIdentity, transport.isUsb,
                     onVideoFrame = { flags, seq, payload -> listener.onVideoFrame(flags, seq, payload) },
-                    onMirrorRequest = { start -> listener.onMirrorRequest(start) })
+                    onMirrorRequest = { a, src, prof -> listener.onMirrorRequest(a, src, prof) })
                 if (!s.handshake(requestWidth, requestHeight, requestFps)) {
                     s.close("handshake failed")
                     continue
