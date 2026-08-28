@@ -115,8 +115,18 @@ class InkOverlay(context: Context) : View(context), LocalInk {
             val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             return b to Canvas(b)
         }
+        // Hand the old surfaces back before replacing them. At this panel's size
+        // each ARGB_8888 layer is around fifteen megabytes, and a rotation
+        // replaces both - waiting for the collector to notice that is how a
+        // couple of rotations turn into a stall or an allocation failure.
+        val oldFresh = freshBmp
+        val oldFading = fadingBmp
+
         val (fb, fc) = layer(); freshBmp = fb; freshCvs = fc
         val (db, dc) = layer(); fadingBmp = db; fadingCvs = dc
+
+        oldFresh?.recycle()
+        oldFading?.recycle()
         freshBounds.setEmpty(); fadingBounds.setEmpty()
         freshHasInk = false
     }
