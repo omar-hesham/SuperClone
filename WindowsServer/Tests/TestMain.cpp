@@ -113,6 +113,71 @@ static void TestOversizedStatusIgnoresTheExtra() {
     CHECK_EQ(out.revision, uint32_t(3), "revision still read from the front");
 }
 
+#include "MirrorState.h"
+
+static MirrorStatus MakeStatus(uint32_t rev, uint8_t result, bool unsolicited) {
+    MirrorStatus s{};
+    s.revision = rev;
+    s.result = result;
+    s.unsolicited = unsolicited;
+    return s;
+}
+
+static void TestUnsolicitedIsAlwaysAccepted() {
+    // The canonical case: another app takes the camera while revision 5 is in
+    // flight. The report carries an older revision and is the only account of
+    // what actually happened, so dropping it would leave the dashboard
+    // describing a mode that stopped existing.
+    MirrorTracker t{};
+    t.hasPending = true;
+    t.pendingRevision = 5;
+    t.highestTerminalRevision = 4;
+    const auto verdict = JudgeStatus(t, MakeStatus(4, MIRROR_RESULT_APPLIED, true));
+    CHECK(verdict == StatusVerdict::ApplyTerminal, "unsolicited status is accepted despite an older revision");
+}
+
+static void TestStaleTerminalIsDropped() {
+    MirrorTracker t{};
+    t.highestTerminalRevision = 20;
+    const auto verdict = JudgeStatus(t, MakeStatus(19, MIRROR_RESULT_APPLIED, false));
+    CHECK(verdict == StatusVerdict::Drop, "a terminal older than the highest answered is dropped");
+}
+
+static void TestRolledBackCountsAsAnswered() {
+    // Saying "highest applied" was wrong: RolledBack and Stopped answer a
+    // revision too, and a late reply for an earlier one must not get in.
+    MirrorTracker t{};
+    t.highestTerminalRevision = 20;
+    const auto verdict = JudgeStatus(t, MakeStatus(19, MIRROR_RESULT_ROLLED_BACK, false));
+    CHECK(verdict == StatusVerdict::Drop, "rolled-back answers still block older replies");
+}
+
+static void TestLateReplyForPendingIsStillAccepted() {
+    // The dashboard gave up waiting, but the reply still describes the present.
+    MirrorTracker t{};
+    t.hasPending = false;
+    t.highestTerminalRevision = 4;
+    const auto verdict = JudgeStatus(t, MakeStatus(5, MIRROR_RESULT_APPLIED, false));
+    CHECK(verdict == StatusVerdict::ApplyTerminal, "a late terminal for a newer revision is accepted");
+}
+
+static void TestProgressOnlyForThePendingRevision() {
+    MirrorTracker t{};
+    t.hasPending = true;
+    t.pendingRevision = 11;
+    t.highestTerminalRevision = 9;
+    CHECK(JudgeStatus(t, MakeStatus(11, MIRROR_RESULT_IN_PROGRESS, false)) == StatusVerdict::ResetTimer,
+          "progress for the pending revision resets the timer");
+    CHECK(JudgeStatus(t, MakeStatus(10, MIRROR_RESULT_IN_PROGRESS, false)) == StatusVerdict::Drop,
+          "progress for a superseded revision is dropped");
+}
+
+static void TestRevisionComparisonSurvivesWrapAround() {
+    CHECK(RevisionAtLeast(0u, 0xFFFFFFFFu), "0 is newer than 0xFFFFFFFF after a wrap");
+    CHECK(!RevisionAtLeast(0xFFFFFFFFu, 0u), "0xFFFFFFFF is not newer than 0");
+    CHECK(RevisionAtLeast(7u, 5u), "ordinary ordering still holds");
+}
+
 int main() {
     TestHarnessItself();
     TestMirrorRequestRoundTrip();
@@ -120,6 +185,12 @@ int main() {
     TestShortStatusReadsAsVersionOne();
     TestEmptyStatusIsRejected();
     TestOversizedStatusIgnoresTheExtra();
+    TestUnsolicitedIsAlwaysAccepted();
+    TestStaleTerminalIsDropped();
+    TestRolledBackCountsAsAnswered();
+    TestLateReplyForPendingIsStillAccepted();
+    TestProgressOnlyForThePendingRevision();
+    TestRevisionComparisonSurvivesWrapAround();
     std::printf("\n%d checks, %d failures\n", g_Checks, g_Failures);
     return g_Failures == 0 ? 0 : 1;
 }
