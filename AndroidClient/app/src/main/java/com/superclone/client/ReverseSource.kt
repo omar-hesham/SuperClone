@@ -215,10 +215,24 @@ class CameraSource(
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+        // Anchored to a measurement, not derived from the preview formulas.
+        //
+        // Those formulas answer "how do I show this camera on the device's own
+        // screen", and we are answering something else: how a viewer at a
+        // landscape window on another machine should see it. Measured on this
+        // tablet - back sensor 90, device at ROTATION_90, held normally - the
+        // picture arrived 180 degrees over while the preview formula asked for
+        // 0. The sign is what was wrong; the device rotation itself was read
+        // correctly (the system reports ROTATION_90 with rotation unlocked, so
+        // it is the real physical orientation, not the activity's lock).
+        //
+        // The front camera keeps the opposite sign, which is the half of this
+        // still to be confirmed by eye: it predicts 0 where the old formula
+        // predicted 180, so one look at the front camera settles it.
         sensorRotation = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (sensorOrientation + deviceDegrees) % 360
-        } else {
             (sensorOrientation - deviceDegrees + 360) % 360
+        } else {
+            (sensorOrientation + deviceDegrees) % 360
         }
         Log.i(
             tag,
