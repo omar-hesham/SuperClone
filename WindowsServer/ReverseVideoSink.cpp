@@ -53,16 +53,30 @@ void ReverseVideoSink::Enqueue(
             m_Dropped += m_Queue.size();
             m_Queue.clear();
         } else if (m_Queue.size() >= MAX_QUEUED_AUS) {
-            const auto nonIdr = std::find_if(m_Queue.begin(), m_Queue.end(), [](const AccessUnit& queued) {
-                return (queued.flags & FLAG_VIDEO_CONFIG) == 0;
-            });
-            if (nonIdr != m_Queue.end()) m_Queue.erase(nonIdr);
-            else m_Queue.pop_front();
-            ++m_Dropped;
+            // Shed forward to the next keyframe rather than lifting one access
+            // unit out of the middle. Erasing a P-frame leaves the frames that
+            // reference it behind, and the decoder cannot make a picture from
+            // them - so the drop costs the rest of the group either way, minus
+            // the corruption on the way there.
+            auto nextIdr = std::find_if(
+                m_Queue.begin() + 1, m_Queue.end(), [](const AccessUnit& queued) {
+                    return IsResumeBoundary(queued.flags);
+                });
+            const size_t shed = (nextIdr != m_Queue.end())
+                              ? size_t(std::distance(m_Queue.begin(), nextIdr))
+                              : m_Queue.size();
+            m_Queue.erase(m_Queue.begin(), m_Queue.begin() + shed);
+            m_Dropped += shed;
+            if (nextIdr == m_Queue.end()) {
+                // Nothing decodable was left to fall back on; ask for a fresh
+                // start rather than feeding the decoder a headless group.
+                m_WaitingForIdr = true;
+            }
         }
         m_Queue.push_back(std::move(unit));
         ++m_Enqueued;
         m_ReceivedBytes += len;
+        if (m_Queue.size() > m_QueueHighWater) m_QueueHighWater = m_Queue.size();
     }
     m_Wake.notify_one();
 }
@@ -158,9 +172,12 @@ void ReverseVideoSink::LogDiagnostics() {
     const uint64_t presented = m_Renderer.PresentedFrames();
     const uint64_t dropped = m_Dropped.load();
     size_t queued = 0;
+    size_t highWater = 0;
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         queued = m_Queue.size();
+        highWater = m_QueueHighWater;
+        m_QueueHighWater = m_Queue.size();
     }
     const uint64_t decoderErrors = m_Receiver.DecoderErrors();
     const int decodedRate = int((decoded - m_LastDiagDecoded) / elapsed + 0.5);
@@ -170,7 +187,15 @@ void ReverseVideoSink::LogDiagnostics() {
               << " presented=" << presentedRate
               << " dropped=" << droppedRate
               << " queue=" << queued
+              << " peak=" << highWater << "/" << MAX_QUEUED_AUS
               << " decoderErrors=" << decoderErrors << std::endl;
+    // Say it out loud when the link is shedding, so a burst is a reported fact
+    // rather than something to be inferred from a number that looks low.
+    if (droppedRate > 0 && decodedRate > 0 && droppedRate * 20 > decodedRate) {
+        std::cerr << "[reverse] shedding " << droppedRate << " AU/s against "
+                  << decodedRate << " decoded - the link is not keeping up"
+                  << std::endl;
+    }
     m_LastDiagLog = now;
     m_LastDiagDecoded = decoded;
     m_LastDiagPresented = presented;

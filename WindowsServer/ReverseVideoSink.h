@@ -69,7 +69,12 @@ private:
         return (flags & (FLAG_VIDEO_CONFIG | FLAG_VIDEO_KEYFRAME)) != 0;
     }
 
-    static constexpr size_t MAX_QUEUED_AUS = 4;
+    // Four access units is 133 ms at 30 fps, and adb delivers in bursts rather
+    // than a smooth stream - so an ordinary USB hiccup overflowed the queue and
+    // cost whole frames. Ten gives a burst somewhere to land. It is a ceiling,
+    // not a target: the queue sits near empty whenever the link keeps up, so
+    // this buys tolerance rather than latency.
+    static constexpr size_t MAX_QUEUED_AUS = 10;
     mutable std::mutex m_Mutex;
     std::condition_variable m_Wake;
     std::deque<AccessUnit> m_Queue;
@@ -88,6 +93,9 @@ private:
     std::atomic<uint64_t> m_Dropped{ 0 };
     std::atomic<uint64_t> m_PresentationErrors{ 0 };
     std::atomic<uint64_t> m_ReceivedBytes{ 0 };
+    // Deepest the queue got since the last diagnostic line. A burst that filled
+    // it and drained before the next sample would otherwise leave no trace.
+    size_t m_QueueHighWater = 0;
     uint32_t m_LastFedSequence = 0;
     uint64_t m_LastDecoderErrors = 0;
     std::chrono::steady_clock::time_point m_LastDiagLog{};

@@ -13,6 +13,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Independent tablet-to-PC session. It owns its socket, threads and bounded
@@ -34,6 +35,8 @@ class ReverseProtocolSession(
     private data class VideoFrame(val bytes: ByteArray, val keyframe: Boolean)
     private val controlQueue = LinkedBlockingQueue<ControlFrame>()
     private val videoQueue = ArrayBlockingQueue<VideoFrame>(8)
+    private val droppedFrames = AtomicLong(0)
+    private val droppedGops = AtomicLong(0)
 
     @Volatile var closeReason: String = "closed"; private set
     @Volatile private var lastRxMs = SystemClock.elapsedRealtime()
@@ -64,7 +67,17 @@ class ReverseProtocolSession(
         Thread({ watchdogLoop() }, "scln-reverse-watchdog").apply { isDaemon = true }.start()
     }
 
-    /** Drops a non-IDR AU first and never blocks the encoder drain thread. */
+    /**
+     * Sheds whole GOPs rather than individual frames, and never blocks the
+     * encoder drain thread.
+     *
+     * Removing one P-frame from the middle of the queue leaves its dependents
+     * behind, referencing a picture the PC will never receive. The PC then
+     * detects the sequence gap, flushes its decoder and asks for a new IDR - so
+     * the frame we "saved" is lost anyway, plus a round trip and everything
+     * decoded in between. Dropping forward to the next keyframe costs the same
+     * pictures without the recovery.
+     */
     fun sendVideo(accessUnit: ByteArray, flags: Int = 0): Boolean {
         if (closed.get() || accessUnit.size > Protocol.MAX_VIDEO_PAYLOAD) return false
         val keyframe = flags and Protocol.FLAG_VIDEO_CONFIG != 0
@@ -73,16 +86,29 @@ class ReverseProtocolSession(
             keyframe,
         )
         if (videoQueue.offer(frame)) return true
-        val nonIdr = videoQueue.firstOrNull { !it.keyframe }
-        if (nonIdr != null) {
-            videoQueue.remove(nonIdr)
-        } else if (!keyframe) {
-            return false
-        } else {
-            videoQueue.poll()
+
+        // Full. Discard the oldest GOP: everything ahead of the next keyframe,
+        // which is a self-contained group whose loss orphans nothing after it.
+        val queued = videoQueue.toList()
+        // Index into the queue of the keyframe that starts the *next* group.
+        // Searching past the head keeps a queue whose head is itself a keyframe
+        // from matching at once and dropping nothing.
+        val nextKeyframeAt = queued.drop(1).indexOfFirst { it.keyframe }
+        val shed = if (nextKeyframeAt >= 0) nextKeyframeAt + 1 else queued.size
+        repeat(shed) { videoQueue.poll() }
+        droppedGops.incrementAndGet()
+        droppedFrames.addAndGet(shed.toLong())
+        if (nextKeyframeAt < 0 && !keyframe) {
+            // One incomplete GOP and nothing to fall back on, so the queue is
+            // now empty mid-group. The PC's gap detection will ask for an IDR.
+            Log.w("SuperClone_Reverse", "Queue full mid-GOP - shed $shed frames, awaiting IDR")
         }
         return videoQueue.offer(frame)
     }
+
+    /** Shed counters, so a backlog shows up as a number instead of a hunch. */
+    fun droppedFrameCount(): Long = droppedFrames.get()
+    fun droppedGopCount(): Long = droppedGops.get()
 
     fun sendControl(reason: Int, detail: String, waitForFlushMs: Long = 0): Boolean {
         if (closed.get()) return false
