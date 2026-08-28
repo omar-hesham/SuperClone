@@ -150,10 +150,6 @@ class ReverseCapture(
         stopRequested.set(false)
         val choice = chooseEncoder(mirrorProfile)
             ?: return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
-        appliedProfile = mirrorProfile
-        appliedWidth = choice.width
-        appliedHeight = choice.height
-        appliedFps = choice.fps
         val codec = try {
             MediaCodec.createByCodecName(choice.name)
         } catch (e: Exception) {
@@ -196,7 +192,15 @@ class ReverseCapture(
                 throw IllegalStateException("${newSource.label} source failed to start")
             }
             source = newSource
+
+            // Only now is any of this true. Setting it earlier meant a start
+            // that failed still reported the profile it had hoped for, which is
+            // exactly the lie the applied/requested split exists to prevent.
             appliedSource = mirrorSource
+            appliedProfile = mirrorProfile
+            appliedWidth = choice.width
+            appliedHeight = choice.height
+            appliedFps = choice.fps
 
             drainThread = Thread({ drainLoop(codec) }, "scln-reverse-encoder-drain").apply {
                 isDaemon = true
