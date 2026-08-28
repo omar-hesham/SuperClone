@@ -166,6 +166,10 @@ public final class Server {
         final byte[] lenBuf = new byte[2];   // TYPE_TEXT length prefix
         long downTime = 0;
         boolean gestureActive = false;
+        // Last injected position. If the PC vanishes mid-stroke we have to
+        // finish the gesture ourselves, and a cancel has to land somewhere.
+        float lastX = 0;
+        float lastY = 0;
         // One gesture is maintained across commands; downTime is captured on DOWN
         // and reused for every MOVE/UP so the framework sees a single stroke.
         while (true) {
@@ -253,8 +257,11 @@ public final class Server {
 
             final boolean stylus = (flags & 0x01) != 0;
             final float pressure = pressureRaw / 65535.0f;
-            final float pixelX = (nx / 65535.0f) * sDisplayW;
-            final float pixelY = (ny / 65535.0f) * sDisplayH;
+            // Scale onto the last addressable pixel, not the pixel count: a
+            // fully-right normalized 1.0 multiplied by the width lands one past
+            // the edge, so the rightmost and bottom columns were unreachable.
+            final float pixelX = (nx / 65535.0f) * (sDisplayW - 1);
+            final float pixelY = (ny / 65535.0f) * (sDisplayH - 1);
 
             final int action;
             switch (type) {
@@ -315,12 +322,32 @@ public final class Server {
 
                 ei.inject(event, InjectorCore.INJECT_INPUT_EVENT_MODE_ASYNC);
                 event.recycle();
+                lastX = pixelX;
+                lastY = pixelY;
 
                 if (type == TYPE_UP || type == TYPE_CANCEL) {
                     gestureActive = false;
                 }
             } catch (Exception e) {
                 System.err.println("inject failed (type=" + type + "): " + e);
+            }
+        }
+
+        // Every exit above is a break out of the read loop, which happens when
+        // the PC goes away - and it can go away between a DOWN and its UP. The
+        // device would then be left holding a touch nothing will ever release,
+        // which locks whatever was under the pointer. Finish the stroke.
+        if (gestureActive) {
+            try {
+                final long now = SystemClock.uptimeMillis();
+                final MotionEvent cancel = MotionEvent.obtain(
+                        downTime, now, MotionEvent.ACTION_CANCEL, lastX, lastY, 0);
+                cancel.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                ei.inject(cancel, InjectorCore.INJECT_INPUT_EVENT_MODE_ASYNC);
+                cancel.recycle();
+                System.err.println("client vanished mid-gesture - injected CANCEL");
+            } catch (Exception e) {
+                System.err.println("cancel-on-disconnect failed: " + e);
             }
         }
 
