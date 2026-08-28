@@ -72,6 +72,9 @@ class ReverseCapture(
     @Volatile var appliedWidth: Int = 0; private set
     @Volatile var appliedHeight: Int = 0; private set
     @Volatile var appliedFps: Int = 0; private set
+    // Degrees the PC must turn the picture by. A camera sensor sits at a fixed
+    // angle to the device and there is nowhere on this side to correct it.
+    @Volatile var appliedRotation: Int = 0; private set
 
     private var source: ReverseSource? = null
 
@@ -200,6 +203,7 @@ class ReverseCapture(
             appliedWidth = choice.width
             appliedHeight = choice.height
             appliedFps = choice.fps
+            appliedRotation = newSource.rotationDegrees
 
             drainThread = Thread({ drainLoop(codec) }, "scln-reverse-encoder-drain").apply {
                 isDaemon = true

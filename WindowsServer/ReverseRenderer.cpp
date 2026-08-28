@@ -323,6 +323,18 @@ bool ReverseRenderer::EnsureVideoProcessor(UINT sourceWidth, UINT sourceHeight) 
     return true;
 }
 
+
+// A rotated stream swaps what "wide" means, so the letterbox has to be worked
+// out against the turned picture rather than the one that arrived.
+static D3D11_VIDEO_PROCESSOR_ROTATION RotationFor(unsigned quarterTurns) {
+    switch (quarterTurns & 3) {
+    case 1:  return D3D11_VIDEO_PROCESSOR_ROTATION_90;
+    case 2:  return D3D11_VIDEO_PROCESSOR_ROTATION_180;
+    case 3:  return D3D11_VIDEO_PROCESSOR_ROTATION_270;
+    default: return D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
+    }
+}
+
 bool ReverseRenderer::EnsureCameraTargets(UINT sourceWidth, UINT sourceHeight) {
     if (m_CamProcessor && m_CamWidth == sourceWidth && m_CamHeight == sourceHeight) return true;
     ReleaseCom(m_CamProcessor);
@@ -398,6 +410,9 @@ void ReverseRenderer::PublishToCamera(ID3D11Texture2D* texture, UINT subresource
         inputView->Release();
         return;
     }
+    const unsigned turns = m_QuarterTurns.load();
+    m_VideoContext->VideoProcessorSetStreamRotation(
+        m_CamProcessor, 0, turns != 0, RotationFor(turns));
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = inputView;
@@ -436,7 +451,14 @@ bool ReverseRenderer::PresentNv12(
         return false;
     }
 
-    const float sourceAspect = float(sourceWidth) / float(sourceHeight);
+    const unsigned turns = m_QuarterTurns.load();
+    m_VideoContext->VideoProcessorSetStreamRotation(
+        m_VideoProcessor, 0, turns != 0, RotationFor(turns));
+    // A quarter or three-quarter turn puts the picture on its side, so the fit
+    // has to be computed from the dimensions the viewer will actually see.
+    const float visibleW = (turns & 1) ? float(sourceHeight) : float(sourceWidth);
+    const float visibleH = (turns & 1) ? float(sourceWidth) : float(sourceHeight);
+    const float sourceAspect = visibleW / visibleH;
     const float targetAspect = float(m_ClientWidth) / float(m_ClientHeight);
     RECT destination{};
     if (sourceAspect > targetAspect) {

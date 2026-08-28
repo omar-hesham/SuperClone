@@ -64,9 +64,10 @@ class ConnectionManager(
         width: Int = 0,
         height: Int = 0,
         fps: Int = 0,
+        rotation: Int = 0,
     ) {
         session?.takeIf { it.isAlive }
-            ?.sendMirrorStatus(state, source, profile, width, height, fps)
+            ?.sendMirrorStatus(state, source, profile, width, height, fps, rotation)
     }
 
     private fun loop() {

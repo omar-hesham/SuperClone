@@ -141,6 +141,7 @@ class ProtocolSession(
         width: Int = 0,
         height: Int = 0,
         fps: Int = 0,
+        rotation: Int = 0,
     ) {
         val payload = byteArrayOf(
             (if (state != 0) 1 else 0).toByte(),
@@ -149,6 +150,8 @@ class ProtocolSession(
             ((width shr 8) and 0xFF).toByte(), (width and 0xFF).toByte(),
             ((height shr 8) and 0xFF).toByte(), (height and 0xFF).toByte(),
             (fps and 0xFF).toByte(),
+            // Quarter turns, so one byte covers every angle a sensor can sit at.
+            ((rotation % 360) / 90).toByte(),
         )
         enqueueControl(buildFrame(Protocol.MSG_MIRROR_STATUS, 0, 0, payload))
     }

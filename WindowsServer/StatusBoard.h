@@ -66,6 +66,8 @@ struct StatusBoard {
     std::atomic<unsigned> appliedWidth{ 0 };
     std::atomic<unsigned> appliedHeight{ 0 };
     std::atomic<unsigned> appliedFps{ 0 };
+    // Quarter turns the reverse picture needs; non-zero only for a camera.
+    std::atomic<unsigned> appliedRotation{ 0 };
     // Set when a click changed source/profile on a running mirror, so the loop
     // sends a reconfigure rather than a start.
     std::atomic<bool> mirrorConfigRequest{ false };

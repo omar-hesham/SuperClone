@@ -63,6 +63,7 @@ constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client
 //   [3-4] width   - encoded width, big-endian
 //   [5-6] height  - encoded height, big-endian
 //   [7]   fps     - encoded frame rate
+//   [8]   rotation - quarter turns the PC must apply (0-3)
 //
 // The tablet reports what it *applied*, not what was asked of it. The encoder
 // falls back when a profile is unsupported, and a dashboard that echoed the
@@ -167,6 +168,10 @@ public:
         uint16_t width = 0;
         uint16_t height = 0;
         uint8_t  fps = 0;
+        // Quarter turns the receiver must apply. A camera sensor is mounted at
+        // a fixed angle to the tablet and its frames go straight into the
+        // encoder, so there is nowhere on that side to correct it.
+        uint8_t  quarterTurns = 0;
     };
     using MirrorStatusCallback = std::function<void(const MirrorStatus&)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;

@@ -413,6 +413,7 @@ void ProtocolSession::ReaderLoop() {
                     st.height = uint16_t((payload[5] << 8) | payload[6]);
                     st.fps = payload[7];
                 }
+                if (payload.size() >= 9) st.quarterTurns = payload[8] & 0x03;
                 m_OnMirrorStatus(st);
             }
             break;

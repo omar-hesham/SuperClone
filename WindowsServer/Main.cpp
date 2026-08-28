@@ -519,7 +519,7 @@ int main(int argc, char* argv[]) {
             [&reverseSink](uint8_t reason, const std::string& detail) {
                 reverseSink.OnControl(reason, detail);
             },
-            [](const ProtocolSession::MirrorStatus& st) {
+            [&reverseSink](const ProtocolSession::MirrorStatus& st) {
                 // The tablet is the authority on whether it is capturing. Its
                 // answer ends any pending request and becomes the applied state;
                 // the desired value follows it so the window stops disagreeing.
@@ -535,6 +535,12 @@ int main(int argc, char* argv[]) {
                     Status().appliedWidth.store(st.width);
                     Status().appliedHeight.store(st.height);
                     Status().appliedFps.store(st.fps);
+                    Status().appliedRotation.store(st.quarterTurns * 90u);
+                    // The screen needs no turn; a camera does, and the renderer
+                    // applies it to the window and the virtual camera at once.
+                    reverseSink.SetRotation(st.quarterTurns);
+                } else {
+                    reverseSink.SetRotation(0);
                 }
                 const char* srcName = st.source == MIRROR_SRC_CAMERA_FRONT ? "front camera"
                                     : st.source == MIRROR_SRC_CAMERA_BACK  ? "back camera"

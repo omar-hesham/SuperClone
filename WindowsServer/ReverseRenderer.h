@@ -73,6 +73,12 @@ public:
     // because it already has the device, the context and the frame.
     void SetVirtualCamera(VirtualCamera* camera) { m_VirtualCamera = camera; }
 
+    // Quarter turns to apply to the incoming picture. A camera sensor sits at a
+    // fixed angle to the tablet and its frames reach the encoder uncorrected,
+    // so the turn happens here - which fixes the window and the virtual camera
+    // together, and costs nothing because the video processor does it anyway.
+    void SetRotation(unsigned quarterTurns) { m_QuarterTurns.store(quarterTurns & 3); }
+
 private:
     // A second processor, because the on-screen one is sized to the window and
     // letterboxes; a camera wants the picture at its own size with no bars.
@@ -81,6 +87,7 @@ private:
                          UINT sourceWidth, UINT sourceHeight);
 
     VirtualCamera* m_VirtualCamera = nullptr;
+    std::atomic<unsigned> m_QuarterTurns{ 0 };
     ID3D11VideoProcessor* m_CamProcessor = nullptr;
     ID3D11VideoProcessorEnumerator* m_CamEnum = nullptr;
     ID3D11Texture2D* m_CamTarget = nullptr;    // BGRA, source size

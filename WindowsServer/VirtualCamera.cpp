@@ -167,7 +167,9 @@ bool VirtualCamera::Publish(ID3D11DeviceContext* context, ID3D11Texture2D* stagi
     if (FAILED(context->Map(stagingBgra, 0, D3D11_MAP_READ, 0, &mapped))) return false;
 
     // softcam takes RGB24 bottom-up, the way a Windows DIB is stored, so the
-    // last source row becomes the first destination row.
+    // last source row becomes the first destination row. Byte order needs no
+    // work: DirectShow's "RGB24" is B, G, R per pixel, which is what a BGRA
+    // source already gives us.
     const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
     for (UINT y = 0; y < m_Height; ++y) {
         const uint8_t* srcRow = src + size_t(m_Height - 1 - y) * mapped.RowPitch;

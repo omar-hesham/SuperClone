@@ -37,6 +37,13 @@ interface ReverseSource {
 
     /** Short name for logs, e.g. "screen", "camera-front". */
     val label: String
+
+    /**
+     * Degrees the receiver must rotate this source's picture by to show it
+     * upright: 0, 90, 180 or 270. A screen is always 0; a camera depends on how
+     * its sensor is mounted relative to how the device is being held.
+     */
+    val rotationDegrees: Int get() = 0
 }
 
 /**
@@ -88,6 +95,9 @@ class CameraSource(
 ) : ReverseSource {
     override val label: String =
         if (facing == CameraCharacteristics.LENS_FACING_FRONT) "camera-front" else "camera-back"
+
+    @Volatile private var sensorRotation = 0
+    override val rotationDegrees: Int get() = sensorRotation
 
     private val tag = "SuperClone_${label.split("-").joinToString("") { it.capitalizeFirst() }}"
 
@@ -153,7 +163,38 @@ class CameraSource(
         }
 
         val chosen = chooseSize(map, width, height)
-        Log.i(tag, "Requested ${width}x$height, using camera size ${chosen.width}x${chosen.height}")
+
+        // A camera sensor is mounted at a fixed angle to the device's natural
+        // orientation - 90 on this tablet's back camera, 270 on its front - and
+        // the frames come out at that angle no matter which way the device is
+        // held. Locked to landscape, that lands the picture 180 degrees over
+        // when the tablet is held the other way up, which is the "flipped
+        // camera" that the screen source never showed.
+        //
+        // The frames go straight from the camera into the encoder's input
+        // surface, so there is nowhere here to turn them. Work out the angle and
+        // let the PC apply it: its video processor rotates for free, and doing
+        // it there fixes the window and the virtual camera in one place.
+        val sensorOrientation = try {
+            manager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        } catch (_: CameraAccessException) { 0 }
+        val deviceDegrees = when (currentDisplayRotation()) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        sensorRotation = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation + deviceDegrees) % 360
+        } else {
+            (sensorOrientation - deviceDegrees + 360) % 360
+        }
+        Log.i(
+            tag,
+            "Requested ${width}x$height, using camera size ${chosen.width}x${chosen.height}, " +
+                "sensor=$sensorOrientation device=$deviceDegrees -> rotate $sensorRotation",
+        )
 
         val sessionLatch = java.util.concurrent.CountDownLatch(1)
         var configured = false
@@ -266,6 +307,14 @@ class CameraSource(
         cameraThread?.quitSafely()
         cameraThread = null
         callbackHandler = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int {
+        // The context here is the service's, which has no display of its own on
+        // older APIs, so go through the window manager rather than assuming.
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
+        return wm.defaultDisplay?.rotation ?: Surface.ROTATION_0
     }
 
     private companion object {

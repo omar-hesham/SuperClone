@@ -57,6 +57,9 @@ public:
     // softcam is not installed.
     void SetVirtualCamera(VirtualCamera* camera) { m_Renderer.SetVirtualCamera(camera); }
 
+    // Quarter turns the tablet says its picture needs; a camera's sensor angle.
+    void SetRotation(unsigned quarterTurns) { m_Renderer.SetRotation(quarterTurns); }
+
 private:
     struct AccessUnit {
         uint8_t flags = 0;

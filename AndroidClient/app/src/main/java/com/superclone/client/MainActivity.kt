@@ -135,6 +135,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 service.appliedWidth,
                 service.appliedHeight,
                 service.appliedFps,
+                service.appliedRotation,
             )
         } else {
             connectionManager?.sendMirrorStatus(0)

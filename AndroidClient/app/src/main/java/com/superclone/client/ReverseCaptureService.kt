@@ -55,6 +55,7 @@ class ReverseCaptureService : Service() {
     val appliedWidth: Int get() = capture?.appliedWidth ?: 0
     val appliedHeight: Int get() = capture?.appliedHeight ?: 0
     val appliedFps: Int get() = capture?.appliedFps ?: 0
+    val appliedRotation: Int get() = capture?.appliedRotation ?: 0
 
     /**
      * Changes quality or capture source on a running mirror. Returns false if
