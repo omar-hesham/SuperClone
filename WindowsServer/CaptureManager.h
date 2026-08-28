@@ -17,10 +17,6 @@ public:
     // output). Extend mode points this at the virtual display.
     bool Initialize(UINT outputIndex = 0);
 
-    // Hot-plug recovery: re-acquire a monitor by its \\.\DISPLAYn device name
-    // (indices renumber when the topology changes, names are stable).
-    bool InitializeByName(const std::wstring& deviceName);
-
     // Device name of the currently targeted monitor ("\\.\DISPLAY3"), or empty.
     std::wstring DeviceName() const { return m_DeviceName; }
 
@@ -84,7 +80,7 @@ private:
     // Recreates only the duplication + copy texture; the D3D device (which the
     // encoder shares) is left untouched.
     bool CreateDuplication();
-    // Shared body of Initialize / InitializeByName: opens the output whose
+    // Shared body of the Initialize paths: opens the output whose
     // DXGI DeviceName matches, binds a duplicating D3D device, starts capture.
     bool OpenTarget(const WCHAR* targetName);
     static bool OutputExists(const WCHAR* targetName);

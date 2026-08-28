@@ -192,7 +192,6 @@ public:
     TransportKind Kind() const { return m_Kind; }
     SessionRole Role() const { return m_Role; }
     const DeviceId& Id() const { return m_DeviceId; }
-    uint64_t SessionEpoch() const { return m_SessionEpoch; }
     bool IsAlive() const { return !m_Closed.load(); }
 
 private:

@@ -376,13 +376,6 @@ bool CaptureManager::Initialize(UINT outputIndex) {
     return OpenTarget(targetName);
 }
 
-bool CaptureManager::InitializeByName(const std::wstring& deviceName) {
-    if (deviceName.empty()) return false;
-    if (!OpenTarget(deviceName.c_str())) return false;
-    m_OutputIndex = 0;   // index is meaningless after topology changes; name is authoritative
-    return true;
-}
-
 // Shared body: targetName is the DXGI DeviceName ("\\.\DISPLAYn") of the
 // monitor to capture.
 bool CaptureManager::OpenTarget(const WCHAR* targetName) {

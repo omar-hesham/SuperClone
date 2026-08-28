@@ -117,10 +117,9 @@ void ReverseVideoSink::SetIdrRequester(std::function<void()> fn) {
 
 void ReverseVideoSink::SetPointerSink(
         std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> fn) {
-    m_ControlEnabled = true;
     m_Renderer.SetPointerSink(
         [this, fn = std::move(fn)](uint8_t type, float nx, float ny, float pressure, bool stylus) {
-            if (m_ControlEnabled && fn) fn(type, nx, ny, pressure, stylus);
+            if (fn) fn(type, nx, ny, pressure, stylus);
         });
 }
 
@@ -128,14 +127,14 @@ void ReverseVideoSink::SetKeySink(
         std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn) {
     m_Renderer.SetKeySink(
         [this, fn = std::move(fn)](uint16_t keyCode, uint8_t action, uint8_t meta) {
-            if (m_ControlEnabled && fn) fn(keyCode, action, meta);
+            if (fn) fn(keyCode, action, meta);
         });
 }
 
 void ReverseVideoSink::SetTextSink(std::function<void(const std::wstring&)> fn) {
     m_Renderer.SetTextSink(
         [this, fn = std::move(fn)](const std::wstring& text) {
-            if (m_ControlEnabled && fn) fn(text);
+            if (fn) fn(text);
         });
 }
 

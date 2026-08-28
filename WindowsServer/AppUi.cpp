@@ -61,6 +61,9 @@ NOTIFYICONDATAW g_Tray{};
 // Last direction radio selection we painted from mirrorState, so WM_TIMER only
 // re-syncs when the actual mirror state changes (not every 500ms tick).
 int g_LastMirrorRadio = -1;
+// Same idea for the quality radio: only repaint it when the applied profile
+// actually changes, so a fallback corrects the button without fighting a click.
+int g_LastQualityRadio = -1;
 
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return L"";
@@ -417,6 +420,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wantRadio != g_LastMirrorRadio) {
                 CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc, wantRadio);
                 g_LastMirrorRadio = wantRadio;
+            }
+            // Same correction for quality. The encoder falls back when a profile
+            // does not fit, and the radio would otherwise keep asserting the one
+            // that was asked for - the exact disagreement the tablet reports its
+            // applied profile to prevent.
+            if (mirror) {
+                const int applied = s.appliedProfile.load();
+                if (applied != g_LastQualityRadio) {
+                    CheckRadioButton(hwnd, kIdMq60, kIdMqMax,
+                                      applied == 1 ? kIdMqSharp
+                                      : (applied == 2 ? kIdMqMax : kIdMq60));
+                    s.mirrorProfile.store(applied);
+                    g_LastQualityRadio = applied;
+                }
             }
         }
         wchar_t tip[128];

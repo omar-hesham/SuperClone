@@ -42,19 +42,15 @@ public:
     ReverseSinkStats Stats() const;
     void SetIdrRequester(std::function<void()> fn);
 
-    // Wires the tablet-window mouse as a control pointer source. All pointer
-    // emission routes through m_ControlEnabled so a user on/off toggle (K2) can
-    // gate it later without touching the renderer. Default enabled.
+    // Wires the tablet-window mouse as a control pointer source.
     void SetPointerSink(std::function<void(uint8_t type, float nx, float ny,
                                             float pressure, bool stylus)> fn);
 
-    // K2 keyboard: wires the tablet-window key/text capture as control sources,
-    // gated by the same m_ControlEnabled flag as the pointer sink. Non-character
-    // keys and Ctrl/Alt combos go as keyCodes; printable text goes as TYPE_TEXT.
+    // K2 keyboard: wires the tablet-window key/text capture as control sources.
+    // Non-character keys and Ctrl/Alt combos go as keyCodes; printable text
+    // goes as TYPE_TEXT.
     void SetKeySink(std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn);
     void SetTextSink(std::function<void(const std::wstring&)> fn);
-
-    void SetControlEnabled(bool on) { m_ControlEnabled = on; }
 
     // Offers every presented frame to Windows as a camera device as well as to
     // the window. Null leaves the picture here, which is what happens when
@@ -109,7 +105,6 @@ private:
     uint64_t m_LastDiagDropped = 0;
     std::function<void()> m_RequestIdr;
     std::chrono::steady_clock::time_point m_LastIdrRequest{};
-    bool m_ControlEnabled = true;
 };
 
 } // namespace superclone

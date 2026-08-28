@@ -12,7 +12,6 @@
 struct StatusBoard {
     // --- pipeline -> UI ---
     std::atomic<bool>  clientConnected{ false };
-    std::atomic<bool>  streaming{ false };      // false while paused by the user
     std::atomic<double> fps{ 0.0 };
     std::atomic<double> encodeMs{ 0.0 };
     std::atomic<double> mbits{ 0.0 };
@@ -42,9 +41,10 @@ struct StatusBoard {
     //   mirrorState      : 0 stopped, 1 capturing - confirmed by the tablet.
     //   mirrorPending    : a request is in flight and unconfirmed. The window
     //                      shows this rather than pretending the click landed.
-    //   mirrorRequestId  : increments per request. The tablet echoes it, so a
-    //                      status belonging to a superseded request cannot flip
-    //                      the state back underneath a newer one.
+    //   mirrorRequestId  : increments per request, so the log can tell two
+    //                      requests apart. It is NOT echoed by the tablet -
+    //                      staleness is handled by mirrorPending and its
+    //                      timeout, which close over one request at a time.
     std::atomic<int>  mirrorState{ 0 };
     std::atomic<int>  mirrorDesired{ 0 };
     std::atomic<bool> mirrorPending{ false };

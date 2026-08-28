@@ -32,8 +32,6 @@ public:
     bool Start(UINT width, UINT height, double fps);
     void Stop();
 
-    bool IsAvailable() const { return m_Camera != nullptr; }
-
     // True once a consumer has opened the camera. Frames written before that
     // go nowhere, which is fine and costs almost nothing.
     bool HasConsumer() const;

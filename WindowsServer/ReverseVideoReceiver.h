@@ -28,7 +28,6 @@ public:
 
     uint64_t DecoderErrors() const { return m_Errors.load(); }
     uint64_t DecodedFrames() const { return m_Decoded.load(); }
-    bool IsAsync() const { return m_Async; }
 
 private:
     bool CreateDecoder();
