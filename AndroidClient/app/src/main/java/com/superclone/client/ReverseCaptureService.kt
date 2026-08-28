@@ -95,9 +95,14 @@ class ReverseCaptureService : Service() {
     private val tag = "SuperClone_RevService"
     private val binder = LocalBinder()
     private var listener: Listener? = null
-    private var capture: ReverseCapture? = null
-    private var connectionManager: ReverseConnectionManager? = null
-    private var foreground = false
+    // Mutated from both the transition executor thread and the main thread
+    // (onDestroy, the ReverseConnectionManager.Listener callbacks below, and
+    // ReverseCapture's own posted onStopped closure all touch these) -
+    // @Volatile so a write on one thread is visible to a read on the other,
+    // not just eventually consistent.
+    @Volatile private var capture: ReverseCapture? = null
+    @Volatile private var connectionManager: ReverseConnectionManager? = null
+    @Volatile private var foreground = false
 
     // Every ReverseCapture this service builds captures its own generation
     // number at construction. Capture.stop() notifies asynchronously (posted
@@ -350,8 +355,14 @@ class ReverseCaptureService : Service() {
             // transition, which computes its own plan from appliedMode /
             // appliedProfile (still fromMode / fromProfile - untouched
             // above), does not find a camera or encoder it does not know
-            // about.
-            capture?.stop(Protocol.REV_STOP_USER, "Superseded before commit")
+            // about. Nulled synchronously before stop() for the same reason
+            // as stopCapture() above - the queued transition reads
+            // `capture == null` on this same thread moments from now, and
+            // must not see a stale, already-dead reference.
+            val built = capture
+            capture = null
+            connectionManager = null
+            built?.stop(Protocol.REV_STOP_USER, "Superseded before commit")
             return
         }
         if (ok) {
@@ -426,6 +437,14 @@ class ReverseCaptureService : Service() {
         // what this call is about to build.
         val myGeneration = ++captureGeneration
         capture?.stop(Protocol.REV_STOP_USER, "Rebuilding for a fresh capture session")
+        // Nulled synchronously (same reasoning as stopCapture() and the
+        // superseded-cleanup branch above) rather than left to the old
+        // object's posted onStopped closure - `capture` is reassigned to
+        // the new candidate a few lines down on this same thread, so
+        // nothing outside this function ever observes the gap, but leaving
+        // a stale reference here even briefly is the exact inconsistency
+        // this fix removes everywhere else.
+        capture = null
         connectionManager?.stop(Protocol.REV_STOP_USER, "Rebuilding for a fresh capture session")
         connectionManager = null
 
@@ -498,6 +517,21 @@ class ReverseCaptureService : Service() {
     fun stopCapture(reasonCode: Int, detail: String) {
         val active = capture
         if (active != null) {
+            // Null synchronously, before issuing stop() - not after it,
+            // and not left to its posted onStopped closure. That closure
+            // only runs later on the main looper, and applyPlan's acquire
+            // step reads `capture == null` synchronously on the transition
+            // executor to decide whether a target needs a fresh capture
+            // object. On Forward -> Camera in particular - the one target
+            // whose plan carries no Step.CONSENT, so nothing makes the next
+            // transition wait for that closure - a stale non-null `capture`
+            // here would route straight into `capture!!.applyMode(...)` on
+            // an object whose `running` is already false, which returns
+            // false immediately and reports RolledBack/Stopped without ever
+            // attempting the camera. `active` still holds the reference
+            // stop() needs, so nulling the field first costs nothing.
+            capture = null
+            connectionManager = null
             active.stop(reasonCode, detail)
         } else {
             connectionManager?.stop(reasonCode, detail)
