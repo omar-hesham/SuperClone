@@ -178,6 +178,19 @@ static void TestRevisionComparisonSurvivesWrapAround() {
     CHECK(RevisionAtLeast(7u, 5u), "ordinary ordering still holds");
 }
 
+static void TestUnsolicitedAcceptedEvenWhenStale() {
+    // ApplyTerminal here does not license the caller to write status.revision
+    // into highestTerminalRevision: an unsolicited status is accepted no
+    // matter how old its revision is, so a caller that assigns instead of
+    // taking the max would drag highestTerminalRevision backwards and let a
+    // later, already-answered reply back in. See the contract comment on
+    // MirrorTracker.
+    MirrorTracker t{};
+    t.highestTerminalRevision = 20;
+    const auto verdict = JudgeStatus(t, MakeStatus(4, MIRROR_RESULT_APPLIED, true));
+    CHECK(verdict == StatusVerdict::ApplyTerminal, "unsolicited status is accepted even when its revision is stale");
+}
+
 int main() {
     TestHarnessItself();
     TestMirrorRequestRoundTrip();
@@ -191,6 +204,7 @@ int main() {
     TestLateReplyForPendingIsStillAccepted();
     TestProgressOnlyForThePendingRevision();
     TestRevisionComparisonSurvivesWrapAround();
+    TestUnsolicitedAcceptedEvenWhenStale();
     std::printf("\n%d checks, %d failures\n", g_Checks, g_Failures);
     return g_Failures == 0 ? 0 : 1;
 }
