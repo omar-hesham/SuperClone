@@ -97,6 +97,7 @@ class ReverseCapture(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setFloat("max-fps-to-encoder", choice.fps.toFloat())
                 }
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / choice.fps)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
