@@ -42,4 +42,9 @@ dependencies {
     // into the buffer the display is scanning out from, skipping the
     // Choreographer wait and the triple-buffer queue a normal View pays.
     implementation("androidx.graphics:graphics-core:1.0.3")
+
+    // JVM unit tests. The state model and the transition table are written
+    // without Android imports precisely so they can run here, with no device
+    // and no emulator.
+    testImplementation("junit:junit:4.13.2")
 }

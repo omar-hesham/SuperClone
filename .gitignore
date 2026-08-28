@@ -11,6 +11,7 @@ AndroidClient/local.properties
 # Visual Studio / MSBuild
 WindowsServer/x64/
 WindowsServer/SuperCloneServer/
+WindowsServer/Tests/x64/
 WindowsServer/.vs/
 WindowsDriver/x64/
 WindowsDriver/.vs/
