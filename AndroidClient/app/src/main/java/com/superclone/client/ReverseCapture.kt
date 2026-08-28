@@ -97,6 +97,19 @@ class ReverseCapture(
         requestIdrPending.set(true)
     }
 
+    /**
+     * Which MIRROR_REASON_* the most recent failed start()/applyMode() call
+     * failed for. Set just before each `return false` that can be reached
+     * from a failing start()/applyMode(), read by the caller immediately
+     * after - never during a later, unrelated attempt (in particular,
+     * applyMode's own restore-the-previous-profile retry must not be
+     * allowed to overwrite the reason the ORIGINAL target failed for, since
+     * that retry can itself fail or succeed for a completely different
+     * reason). Defaults to ENCODER_FAILED, the fallback for the codec
+     * exceptions this was never distinguishing before.
+     */
+    @Volatile var lastFailureReason: Int = Protocol.MIRROR_REASON_ENCODER_FAILED; private set
+
     /** The profile and source actually running, for the status the PC believes. */
     @Volatile var appliedProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH; private set
     @Volatile var appliedSource: Int = SOURCE_SCREEN; private set
@@ -193,14 +206,24 @@ class ReverseCapture(
         val previousSource = appliedSource
         if (chooseEncoder(toProfile) == null) {
             Log.w(tag, "applyMode: profile $toProfile unsupported - staying on $previousProfile")
+            lastFailureReason = Protocol.MIRROR_REASON_PROFILE_UNSUPPORTED
             return false
         }
         stopEncoderOnly()
         if (startEncoder(toProfile, newSource, keepSession = true)) return true
+        // startEncoder just set lastFailureReason for THIS failure - capture
+        // it now, because the restore attempt below calls startEncoder again
+        // and would otherwise overwrite it with whatever the restore hits
+        // (which may be a completely different reason, or none at all).
+        val targetFailureReason = lastFailureReason
         Log.w(tag, "applyMode: mode $toMode/profile $toProfile failed - restoring $previousSource/$previousProfile")
-        if (startEncoder(previousProfile, previousSource, keepSession = true)) return false
+        if (startEncoder(previousProfile, previousSource, keepSession = true)) {
+            lastFailureReason = targetFailureReason
+            return false
+        }
         // Neither works: the encoder is gone and there is nothing to fall back
         // to, so end the session rather than report a mirror that is not running.
+        lastFailureReason = targetFailureReason
         stop(Protocol.REV_STOP_CAPTURE_ERROR, "Encoder could not be rebuilt")
         return false
     }
@@ -224,8 +247,15 @@ class ReverseCapture(
         keepSession: Boolean = false,
     ): Boolean {
         stopRequested.set(false)
-        var choice = chooseEncoder(mirrorProfile)
-            ?: return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
+        // Default for this attempt. Overwritten below at the two points that
+        // are not a generic codec failure; a MediaCodec/source exception
+        // caught further down leaves this as-is, which is the honest answer
+        // for those - they really are the encoder failing to come up.
+        lastFailureReason = Protocol.MIRROR_REASON_ENCODER_FAILED
+        var choice = chooseEncoder(mirrorProfile) ?: run {
+            lastFailureReason = Protocol.MIRROR_REASON_PROFILE_UNSUPPORTED
+            return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
+        }
 
         // Ask the source what it can really deliver before building anything.
         // The profile names a target; a camera answers with the nearest size it
@@ -236,9 +266,10 @@ class ReverseCapture(
             val fit = probe.preferredSize(choice.width, choice.height)
             if (fit.width != choice.width || fit.height != choice.height) {
                 Log.i(tag, "Source offers ${fit.width}x${fit.height} for ${choice.width}x${choice.height}")
-                choice = chooseEncoderForSize(mirrorProfile, fit.width, fit.height)
-                    ?: return failStart(
-                        "No encoder for the size ${probe.label} offers", keepSession)
+                choice = chooseEncoderForSize(mirrorProfile, fit.width, fit.height) ?: run {
+                    lastFailureReason = Protocol.MIRROR_REASON_PROFILE_UNSUPPORTED
+                    return failStart("No encoder for the size ${probe.label} offers", keepSession)
+                }
             }
         }
         val codec = try {
@@ -282,6 +313,13 @@ class ReverseCapture(
             val newSource = makeSource(mirrorSource)
                 ?: throw IllegalStateException("No source for $mirrorSource")
             if (!newSource.start(inputSurface!!, choice.width, choice.height)) {
+                // The source itself refused - a missing camera, one already
+                // held by another app, or a configure timeout (see
+                // CameraSource.start). Distinct from the codec exceptions
+                // this try/catch also handles, which stay ENCODER_FAILED.
+                if (mirrorSource == SOURCE_CAMERA_FRONT || mirrorSource == SOURCE_CAMERA_BACK) {
+                    lastFailureReason = Protocol.MIRROR_REASON_CAMERA_UNAVAILABLE
+                }
                 throw IllegalStateException("${newSource.label} source failed to start")
             }
             source = newSource

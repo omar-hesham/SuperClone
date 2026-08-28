@@ -202,10 +202,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 // unplanned capture death (consent revoked, the camera taken
                 // by another app, an unrecoverable encoder failure) reaches
                 // this exactly the same way a planned stop does. The service
-                // has already reset appliedMode to Forward by the time this
-                // runs (ReverseCaptureService.startFor's onStopped callback
-                // and stopCapture's own else-branch both do this before
-                // notifying), so this simply reports it. A planned stop also
+                // has already reset appliedMode (and, in stopCapture's own
+                // else-branch, appliedProfile too) to Forward by the time
+                // this runs - both startFor's onStopped callback and
+                // stopCapture's own else-branch do this before notifying -
+                // so this simply reports it. A planned stop also
                 // reports through onModeApplied and so sends this a second,
                 // harmless time - re-sending an unchanged state is a no-op
                 // (spec Sec3).

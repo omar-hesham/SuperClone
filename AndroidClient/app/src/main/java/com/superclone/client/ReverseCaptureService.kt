@@ -136,6 +136,15 @@ class ReverseCaptureService : Service() {
      */
     @Volatile var pendingFreshProjection: MediaProjection? = null
 
+    /**
+     * Which MIRROR_REASON_* [startFor] most recently failed for. Set just
+     * before each of its `return false`s and read immediately afterward by
+     * [applyPlan] - confined to the transition executor thread like the rest
+     * of a transition's inner workings (unlike appliedMode/appliedProfile
+     * above, which cross to the Listener thread), so no @Volatile here.
+     */
+    private var startForFailureReason: Int = Protocol.MIRROR_REASON_ENCODER_FAILED
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -345,8 +354,19 @@ class ReverseCaptureService : Service() {
         // replacement; capture.applyMode() is only ever asked to become
         // something the running object can honestly deliver.
         val needsFreshCapture = plan.bringUp.contains(Step.CONSENT) || capture == null
+        val attemptedCapture = capture
         val ok = if (needsFreshCapture) startFor(toMode, toProfile)
-                 else capture!!.applyMode(toMode, toProfile, plan.closeCameraFirst)
+                 else attemptedCapture!!.applyMode(toMode, toProfile, plan.closeCameraFirst)
+        // Captured right after the attempt, before any rollback below gets a
+        // chance to run a SECOND applyMode/startFor call that would overwrite
+        // the very reason value this is reading - the rollback restores a
+        // working mode, it does not get to also rewrite why the ORIGINAL
+        // target failed. `attemptedCapture` (not `capture`, which the fresh-
+        // capture path may have already reassigned or nulled) is the object
+        // that path's applyMode call above actually ran on.
+        val failureReason = if (ok) Protocol.MIRROR_REASON_NONE
+                             else if (needsFreshCapture) startForFailureReason
+                             else attemptedCapture!!.lastFailureReason
 
         if (ok && !stillCurrent(revision)) {
             // Built successfully, but overtaken while building it. Only the
@@ -403,7 +423,7 @@ class ReverseCaptureService : Service() {
             report(
                 revision, restoredMode, fromProfile,
                 if (restoredOk) Protocol.MIRROR_RESULT_ROLLED_BACK else Protocol.MIRROR_RESULT_STOPPED,
-                Protocol.MIRROR_REASON_ENCODER_FAILED, unsolicited,
+                failureReason, unsolicited,
             )
         }
     }
@@ -428,6 +448,12 @@ class ReverseCaptureService : Service() {
      * ModeRequirements.needsProjectionConsent = false for camera modes.
      */
     private fun startFor(toMode: Int, toProfile: Int): Boolean {
+        // Reset for this attempt so a stale reason from an earlier, unrelated
+        // transition cannot leak into a failure path below that does not set
+        // its own (the two early `return false`s are internal-invariant
+        // violations that should not be reachable from a real target, not
+        // ones the design has a dedicated reason for).
+        startForFailureReason = Protocol.MIRROR_REASON_ENCODER_FAILED
         val source = ReverseCapture.sourceForMode(toMode) ?: return false
 
         // Bump first: any notification from the object about to be replaced,
@@ -502,6 +528,7 @@ class ReverseCaptureService : Service() {
         )
         capture = candidate
         if (!candidate.start(toProfile, source)) {
+            startForFailureReason = candidate.lastFailureReason
             if (captureGeneration == myGeneration) capture = null
             manager.stop(Protocol.REV_STOP_CAPTURE_ERROR, "Reverse capture failed to start")
             connectionManager = null
@@ -536,6 +563,19 @@ class ReverseCaptureService : Service() {
         } else {
             connectionManager?.stop(reasonCode, detail)
             connectionManager = null
+            // Reset before notifying, not after: this branch runs whenever
+            // stopCapture() is called with nothing actually capturing -
+            // including applyPlan's rollback-during-rollback path
+            // (startFor() failing during the Forward-mode-not-restored
+            // branch, reachable from a failed startFor at :393) - and
+            // appliedMode/appliedProfile otherwise keep whatever the
+            // pre-transition mode was. onCaptureState below reports
+            // unsolicited Stopped carrying that stale mode (MainActivity's
+            // listener reads service.appliedMode straight off this object),
+            // so the PC paints "Tablet screen -> PC" for a capture that was
+            // just torn down and nothing replaced it.
+            appliedMode = Protocol.MIRROR_MODE_FORWARD
+            appliedProfile = Protocol.MIRROR_PROFILE_SMOOTH
             listener?.onCaptureState(false, detail)
             finishForeground()
         }
