@@ -41,6 +41,52 @@ static const char* DisplayTargetLabel(int target) {
     }
 }
 
+// Names for the [mirror] status log line, so a debugging session reads what
+// the tablet actually reported instead of raw MIRROR_MODE_*/MIRROR_RESULT_*
+// numbers. Deliberately local to Main.cpp - AppUi.cpp has its own ReasonText
+// for the window, and the two must not be merged into a shared export: one
+// speaks to a log file, the other to a window, and they will drift.
+static const char* MirrorModeText(int mode) {
+    switch (mode) {
+    case MIRROR_MODE_FORWARD:              return "forward";
+    case MIRROR_MODE_REVERSE_SCREEN:       return "reverse-screen";
+    case MIRROR_MODE_REVERSE_FRONT_CAMERA: return "reverse-front-camera";
+    case MIRROR_MODE_REVERSE_BACK_CAMERA:  return "reverse-back-camera";
+    default:                               return "unknown-mode";
+    }
+}
+static const char* MirrorProfileText(int profile) {
+    switch (profile) {
+    case MIRROR_PROFILE_SMOOTH: return "smooth";
+    case MIRROR_PROFILE_SHARP:  return "sharp";
+    case MIRROR_PROFILE_MAX:    return "max";
+    default:                    return "unknown-profile";
+    }
+}
+static const char* MirrorResultText(int result) {
+    switch (result) {
+    case MIRROR_RESULT_APPLIED:     return "applied";
+    case MIRROR_RESULT_ROLLED_BACK: return "rolled-back";
+    case MIRROR_RESULT_STOPPED:     return "stopped";
+    case MIRROR_RESULT_IN_PROGRESS: return "in-progress";
+    default:                        return "unknown-result";
+    }
+}
+static const char* MirrorReasonText(int reason) {
+    switch (reason) {
+    case MIRROR_REASON_NONE:                 return "none";
+    case MIRROR_REASON_CAMERA_PERMISSION:    return "camera permission refused";
+    case MIRROR_REASON_CAMERA_UNAVAILABLE:   return "camera unavailable";
+    case MIRROR_REASON_PROFILE_UNSUPPORTED:  return "profile unsupported";
+    case MIRROR_REASON_ENCODER_FAILED:       return "encoder failed";
+    case MIRROR_REASON_CONSENT_DENIED:       return "consent denied";
+    case MIRROR_REASON_ACTIVITY_UNAVAILABLE: return "activity unavailable";
+    case MIRROR_REASON_TABLET_TIMEOUT:       return "tablet timeout";
+    case MIRROR_REASON_THERMAL:              return "thermal";
+    default:                                 return "unknown-reason";
+    }
+}
+
 // 15 Mbit/s was tuned for 1080p. The native tablet mode is 2456x1600 - nearly
 // double the pixels - and keeping the old figure starved it, which shows up as
 // mush plus dropped frames rather than as a lower number.
@@ -541,8 +587,19 @@ int main(int argc, char* argv[]) {
                 }
                 if (!st.unsolicited) {
                     mirrorTracker.highestTerminalRevision = st.revision;
-                    mirrorTracker.hasPending = false;
                 }
+                // An accepted terminal status describes the present whether or
+                // not it was solicited, so whatever the tracker thought was
+                // still outstanding is over either way. Clearing hasPending
+                // only inside the !unsolicited branch above left it stale
+                // after an unsolicited terminal (e.g. the tablet's camera
+                // seized by another app mid-request): mirrorPending is cleared
+                // unconditionally just below, but the tracker kept believing a
+                // request was pending, and the 8s timeout cleanup reads
+                // mirrorPending (already false) so it never fires to clear the
+                // tracker either. A later stray IN_PROGRESS for that dead
+                // revision would then get ResetTimer instead of Drop.
+                mirrorTracker.hasPending = false;
                 Status().mirrorPending.store(false);
                 Status().appliedMode.store(st.mode);
                 Status().appliedProfile.store(st.profile);
@@ -555,6 +612,22 @@ int main(int argc, char* argv[]) {
                 Status().desiredMode.store(st.mode);
                 Status().desiredProfile.store(st.profile);
                 reverseSink.SetRotation(st.quarterTurns);
+                // The only line that echoes what the tablet actually reported,
+                // as opposed to what the PC asked for - every debugging session
+                // on this project has been driven from this log.
+                std::cout << "[mirror] status #" << st.revision
+                          << " mode=" << MirrorModeText(st.mode)
+                          << " profile=" << MirrorProfileText(st.profile)
+                          << " result=" << MirrorResultText(st.result);
+                if (st.reason != MIRROR_REASON_NONE) {
+                    std::cout << " reason=" << MirrorReasonText(st.reason);
+                }
+                if (st.mode != MIRROR_MODE_FORWARD) {
+                    std::cout << " " << st.width << "x" << st.height
+                              << "@" << int(st.fps);
+                }
+                if (st.unsolicited) std::cout << " (unsolicited)";
+                std::cout << std::endl;
             },
             [](const std::string& message) {
                 std::cout << "[conn] " << message << std::endl;
