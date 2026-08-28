@@ -235,8 +235,27 @@ class ProtocolSession(
                                 ((payload[1].toInt() and 0xFF) shl 16) or
                                 ((payload[2].toInt() and 0xFF) shl 8) or
                                 (payload[3].toInt() and 0xFF)
-                            mode = payload[4].toInt() and 0xFF
-                            profile = payload[5].toInt() and 0xFF
+                            val rawMode = payload[4].toInt() and 0xFF
+                            val rawProfile = payload[5].toInt() and 0xFF
+                            // Mirror DecodeMirrorRequest's clamp on the C++ side. A
+                            // mode decides whether a camera opens and whether
+                            // consent is asked for, so a byte nobody recognises
+                            // must not silently become "capture the screen" - it
+                            // falls back to the safe, no-consent-needed state
+                            // instead, and the warning keeps a genuine protocol
+                            // mismatch visible rather than absorbing it.
+                            mode = if (rawMode <= Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA) {
+                                rawMode
+                            } else {
+                                Log.w(tag, "Mirror request: out-of-range mode $rawMode, falling back to forward")
+                                Protocol.MIRROR_MODE_FORWARD
+                            }
+                            profile = if (rawProfile <= Protocol.MIRROR_PROFILE_MAX) {
+                                rawProfile
+                            } else {
+                                Log.w(tag, "Mirror request: out-of-range profile $rawProfile, falling back to smooth")
+                                Protocol.MIRROR_PROFILE_SMOOTH
+                            }
                         }
                         onMirrorRequest?.invoke(revision, mode, profile)
                     }

@@ -71,7 +71,7 @@ constexpr uint8_t MIRROR_REASON_CAMERA_UNAVAILABLE  = 2;
 constexpr uint8_t MIRROR_REASON_PROFILE_UNSUPPORTED = 3;
 constexpr uint8_t MIRROR_REASON_ENCODER_FAILED      = 4;
 constexpr uint8_t MIRROR_REASON_CONSENT_DENIED      = 5;
-constexpr uint8_t MIRROR_REASON_ACTIVITY_UNAVAILABLE= 6;
+constexpr uint8_t MIRROR_REASON_ACTIVITY_UNAVAILABLE = 6;
 constexpr uint8_t MIRROR_REASON_TABLET_TIMEOUT      = 7;
 constexpr uint8_t MIRROR_REASON_THERMAL             = 8;
 
