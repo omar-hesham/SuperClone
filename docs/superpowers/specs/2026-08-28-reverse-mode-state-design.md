@@ -1,7 +1,12 @@
 # Reverse-mode state model — design
 
-Status: approved 2026-08-28. Supersedes the ad-hoc source/profile handling
-added between `f22b3d5` and `0e8534d`.
+Status: approved with amendments 2026-08-28. Supersedes the ad-hoc
+source/profile handling added between `f22b3d5` and `0e8534d`.
+
+Amended after review closed four gaps: revision semantics under failure,
+lateness and reconnect (§6); serialized transition execution on the tablet
+(§4); camera-to-camera acquisition, which cannot follow the general rule (§4);
+and protocol version negotiation, which was one-directional (§3).
 
 ## Why this exists
 
@@ -116,13 +121,39 @@ unchanged state is a no-op.
 | 8–9 | `height` | uint16, encoded height |
 | 10 | `fps` | encoded frame rate |
 | 11 | `quarterTurns` | rotation the PC must apply, 0–3 |
-| 12 | `result` | 0 applied, 1 failed and rolled back, 2 failed and stopped |
-| 13 | `reason` | see below; meaningful when `result` is non-zero |
-| 14–15 | reserved | zero |
+| 12 | `result` | see below |
+| 13 | `reason` | see below |
+| 14 | `flags` | bit 0: this status was not requested |
+| 15 | reserved | zero |
 
-Both keep their existing message types. A status shorter than 16 bytes is read
-as the older format so a mismatched pair still connects and reports something
-true, rather than failing silently.
+`result` values:
+
+```
+0 Applied            // the desired mode is running
+1 RolledBack         // it could not be, the previous mode was restored
+2 Stopped            // neither could run; mode reports Forward and forward
+                     // video resumes, matching the session-loss rule in §6
+3 AwaitingUser       // a dialog is open on the tablet; not an outcome yet
+```
+
+`reason` is meaningful whenever it is non-zero, **including with
+`result = Applied`**: a mode that came up on a lower profile than asked is a
+success worth reporting as degraded, and the dashboard says so rather than
+silently showing a profile the user did not choose.
+
+### Version negotiation
+
+Tolerant parsing is not enough on its own. A new PC sending the new request
+layout to an old tablet would have its bytes read against the old layout, which
+is worse than a clean refusal. The two agree at handshake instead:
+
+- HELLO / HELLO_ACK carry a mirror-protocol version.
+- Both at version 2 or above: the layouts in this section.
+- Otherwise: the old single-byte request and status, with the dashboard
+  offering only what the old protocol can express.
+
+Reading a short status as the old format stays as a second line of defence, not
+as the mechanism.
 
 ### Failure reasons
 
@@ -134,6 +165,8 @@ true, rather than failing silently.
 4 EncoderFailed            // codec configure/start failed
 5 ConsentDenied            // MediaProjection consent refused
 6 ActivityUnavailable      // could not bring the app forward
+7 TabletTimeout            // the tablet's own apply step ran out of time
+8 ThermalThrottled         // the device refused the camera or rate while hot
 ```
 
 Each maps to one sentence in the dashboard. The reason a mode did not apply
@@ -141,21 +174,63 @@ should be readable on screen, not recoverable from a log.
 
 ## 4. Applying a change
 
-The tablet applies a whole desired state as one operation:
+### One at a time
+
+Every transition runs on a **single serialized executor** on the tablet. This
+is not the same protection as dropping stale replies: revisions keep the PC's
+*view* honest, but nothing stopped two transitions from *executing* at once.
+Clicking Screen → Front → Back quickly could start one transition, let the next
+in during a permission or camera callback, and have a third arrive while the
+first was rolling back — leaving the device holding resources from three
+different modes.
+
+So: one transition at a time, and at every point where it waits — placement,
+permission, camera open, encoder start — it re-reads the latest desired
+revision. If a newer one has arrived, the current transition is abandoned at
+that checkpoint and the executor goes straight to the newest desired state.
+Intermediate revisions may be skipped entirely; only the newest matters, and
+only its outcome is reported.
+
+### The sequence
 
 1. Compare desired mode with applied mode; consult the table in §2 for the
    placement, permission and capture each requires.
-2. Move the app if the placement differs, and wait for it to actually be there.
-3. Acquire what the new mode needs — camera permission, a camera — **before**
-   tearing down what the old mode holds.
-4. Tear down the old capture, build the new one.
-5. On any failure, restore the previous mode completely and report
-   `result = failed and rolled back` with a reason.
-6. If the previous mode cannot be restored either, stop and report
-   `result = failed and stopped`.
+2. Move the app if the placement differs (see below), and wait for it to
+   actually be there before continuing.
+3. **Preflight** what the new mode needs: does the camera exist, is permission
+   held, does the encoder support a size for this profile. Preflight opens
+   nothing.
+4. **Acquire** the new mode's resources, then tear down the old — except where
+   that is impossible; see camera-to-camera below.
+5. On failure, restore the previous mode completely and report `RolledBack`
+   with a reason.
+6. If the previous mode cannot be restored either, report `Stopped`, report
+   mode `Forward`, and resume forward video.
 
-Step 3 is the ordering that matters: proving the new mode can be built before
-destroying the working one is what makes a failed switch harmless.
+Preflight is separated from acquire because a check that opens nothing can be
+run while the old mode is still live, which is what makes most failures cost
+nothing.
+
+### Moving the app
+
+Android restricts an app in the background from starting its own activity, and
+has tightened this in every recent release. This project has one thing going
+for it: a foreground service is already running for the mirror, which is among
+the conditions that permit it, and the mechanism is **demonstrated working on
+this device** — after a mirror stops, the activity returns to the foreground by
+itself and the subsequent camera start finds it there.
+
+That is evidence, not a guarantee across devices. So:
+
+- The move is attempted with `FLAG_ACTIVITY_REORDER_TO_FRONT` while the
+  foreground service is running.
+- Completion is confirmed by the activity's own `onResume`, not assumed — with
+  a timeout, after which the transition fails as `ActivityUnavailable` rather
+  than proceeding to a camera that will be refused.
+- If a device is found where this does not work, the fallback is a full-screen
+  intent on the existing service notification, which asks the user to tap
+  rather than moving itself. The placement column does not change; only how it
+  is satisfied.
 
 ### Transitions
 
@@ -163,20 +238,39 @@ destroying the working one is what makes a failed switch harmless.
 |---|---|---|
 | `Forward` → `ReverseScreen` | forward video | consent, background, capture, control |
 | `ReverseScreen` → camera | capture, **control** | **foreground**, camera permission, camera |
-| camera → other camera | the camera | the other camera |
+| camera → other camera | camera, encoder if the size differs | the other camera, encoder if the size differs |
 | camera → `ReverseScreen` | camera, **foreground** | **background**, capture, **control** |
 | any `Reverse*` → `Forward` | everything reverse | forward video |
 
-Camera-to-camera is the case that was broken. Nothing in that row can fail for
-a reason the previous row did not already resolve: consent, permission and
-placement are all already correct, and only the camera device changes.
+### Camera to camera
 
-## 5. Rotation
+This row is the one exception to acquire-before-teardown, and pretending
+otherwise would be worse than admitting it. Most devices cannot hold two
+cameras open at once — `getConcurrentCameraIds()` reports which combinations,
+if any, are permitted, and an empty result is normal. The other camera can also
+be held by another app, refused while the device is hot, or offer different
+supported sizes so the encoder has to be rebuilt.
 
-Camera sensors are mounted at a fixed angle to the device — 90° on this
-tablet's back camera, 270° on its front — and frames reach the encoder at that
-angle. The camera writes directly into the encoder's input surface, so there is
-nothing on the tablet between them to turn the picture.
+So the order here is:
+
+```
+preflight the new camera → close the old → open the new
+    → on failure, reopen the old (best effort)
+```
+
+Rollback is **best effort** on this path, not guaranteed: the old camera may
+itself fail to reopen, in which case the result is `Stopped`. That is the
+honest cost of a device that will not hold both, and it is why this row is
+called out rather than folded into the general rule.
+
+Where `getConcurrentCameraIds()` does permit the pair, the general
+acquire-before-teardown order is used and rollback is guaranteed as elsewhere.
+
+## 5. Rotation and mirroring
+
+Camera sensors are mounted at a fixed angle to the device and frames reach the
+encoder at that angle. The camera writes directly into the encoder's input
+surface, so there is nothing on the tablet between them to turn the picture.
 
 The tablet computes the angle and sends it; the PC turns the picture in the
 video processor it already runs for every frame. Doing it there corrects the
@@ -187,29 +281,85 @@ back:  (sensorOrientation - deviceOrientation + 360) % 360
 front: (sensorOrientation + deviceOrientation) % 360
 ```
 
-`deviceOrientation` must be the **physical** orientation of the device. The
-first attempt read it from `WindowManager`, which reflects the activity's
-locked landscape rather than how the tablet is being held — which is why that
-fix changed nothing. It comes from an orientation listener instead, and is
-re-evaluated whenever the device turns: a new status goes out with the new
-`quarterTurns`, same revision, `result = applied`. No request, no click.
+`sensorOrientation` is always read from `SENSOR_ORIENTATION` for the camera in
+use. It happens to be 90 on this tablet's back camera and 270 on its front, but
+those numbers are never assumed — some devices report differently, and folding
+devices can change it at runtime.
 
-Rotation is zero for `ReverseScreen`, which needs no correction.
+`deviceOrientation` is the **physical** orientation of the device. The first
+attempt read it from `WindowManager`, which reflects the activity's locked
+landscape rather than how the tablet is being held — which is why that fix
+changed nothing. It comes from an orientation listener instead:
 
-## 6. Failure and staleness
+- `ORIENTATION_UNKNOWN` (device flat) keeps the last known value rather than
+  snapping to zero.
+- Continuous degrees are quantised to 0/90/180/270 with a band around each
+  boundary, so a tablet held near 45° does not oscillate.
+- A change must hold for a short debounce before it is sent, so tilting the
+  device does not produce a stream of status messages.
 
-- **Stale replies are dropped.** A status whose revision is older than the one
-  the PC is waiting on cannot change displayed state. Clicking three times
-  quickly cannot leave the dashboard on an old answer.
-- **Unsolicited status is truth.** The tablet reports on its own when something
-  changes underneath it — consent revoked, camera taken by another app, the
-  user stopping the mirror on the tablet. It carries the current revision and
-  `result = applied`, because it describes what is now running.
-- **Timeout.** No status for a desired revision within 8 seconds: the dashboard
-  returns to the last applied state and says the tablet did not answer.
-- **Session loss forces `Forward`.** The tablet cannot report that it stopped
-  over a link that is gone, so losing the reverse session sets applied mode to
-  `Forward` locally and resumes forward video.
+Rotation is zero for `ReverseScreen`, which needs no correction. A
+`quarterTurns` outside 0–3 is treated as 0 and logged, so a misaligned byte
+cannot rotate the picture into nonsense.
+
+### Front camera is not mirrored
+
+The front camera is delivered **unmirrored** — what a real webcam does, and
+what the people on the far end of a call expect. Writing behind you stays
+readable. A mirrored preview is a nicety for the person adjusting themselves,
+and it is the tablet's own screen that would be the place for it, not the
+stream.
+
+Rotation alone does not decide this, which is why it is stated: without saying
+so, an implementation could reasonably do either.
+
+## 6. Which status the PC believes
+
+Everything here follows from one rule, stated once so the cases stop
+contradicting each other:
+
+> A status is **accepted** when it describes the present. It is **dropped**
+> only when a newer desired revision has already been answered.
+
+The earlier draft said "drop stale replies" and "unsolicited status is truth"
+in the same section, which cannot both hold: another app taking the camera
+mid-transition produces an unsolicited status carrying an older revision, and
+the first rule would throw away the only report of what actually happened.
+
+### The rules
+
+- **Session generation.** Every reverse session carries a generation, assigned
+  on connect. A status from an older generation is always dropped. Revisions
+  reset to zero with each generation, on both sides, so a PC restart cannot
+  find itself behind a tablet that remembers a higher number. The PC sends its
+  full desired state as the first message of every session — which is free,
+  because re-sending an unchanged state does nothing.
+- **Unsolicited status is always accepted.** Byte 14 bit 0 marks it. It carries
+  the tablet's current revision and reports what is running now: consent
+  revoked, camera lost to another app, the user stopping the mirror on the
+  tablet. It is never compared against a pending revision, because it is not a
+  reply to one.
+- **Solicited status is accepted when its revision is at least the newest one
+  already applied.** Not "equal to the pending one": a reply that arrives after
+  the dashboard gave up waiting still describes the present, and throwing it
+  away would leave the dashboard showing something older and less true.
+- **Revision comparison is wrap-safe** — the difference is taken as a signed
+  32-bit value rather than compared directly, so a counter that wraps does not
+  invert the ordering.
+- **`AwaitingUser` resets the timer.** A consent or permission dialog waits on
+  a person, and no fixed timeout is right for that. The tablet sends
+  `AwaitingUser` as soon as it raises a dialog; the PC restarts its wait and
+  says what it is waiting for.
+- **Timeout is 8 seconds of silence**, not 8 seconds of work. With
+  `AwaitingUser` in place it only expires when the tablet has genuinely gone
+  quiet. On expiry the PC re-sends the same revision once, then returns the
+  dashboard to the last applied state.
+- **Session loss allows a reconnect window.** The dashboard shows the mirror as
+  reconnecting for up to 10 seconds rather than dropping to `Forward` at once —
+  a Wi-Fi blink should not cost the user their mode. Forward video resumes
+  immediately regardless, since nothing is arriving. If the session returns
+  within the window the PC re-sends its desired state under the new generation;
+  if it does not, applied mode becomes `Forward`.
 
 ## 7. Dashboard rules
 
@@ -231,13 +381,24 @@ is the point of this section.
 | Test | Catches |
 |---|---|
 | Transition table as a pure function | a switch that tears down or builds the wrong thing; any mode pair with undefined behaviour |
+| Message sequences against the dashboard's accept/drop logic | the contradiction §6 was rewritten to remove — the canonical case is `request 5 → unsolicited 4 → status 5 RolledBack`, which must leave the dashboard on what is running, not on a mode that stopped existing |
+| Rapid request sequences | a transition abandoned mid-permission; revisions skipped; the executor ending on anything but the newest desired state |
+| Reconnect | revisions reset per generation; a status from an older generation ignored; desired state re-sent on connect |
+| Wrap-around revisions | ordering still correct across the uint32 boundary |
 | `chooseEncoder(profile)` against recorded capabilities | a profile returning a size the encoder does not support |
-| Rotation arithmetic over every (sensor × device) pair | the upside-down camera |
-| Protocol round-trip and truncated/oversized payloads | a field written one way and read another |
-| Revision ordering | a stale reply changing state |
+| Rotation arithmetic over every (sensor × device) pair, plus unknown/boundary angles | the upside-down camera; oscillation near 45°; a flat device snapping to zero |
+| Protocol round-trip, truncated and oversized payloads, version mismatch both ways | a field written one way and read another; a new PC talking to an old tablet |
 
-**With hardware,** through the on-demand harness: consent, real camera
-behaviour, thermals, and the physical rotation that only a person can perform.
+**With hardware,** through the on-demand harness:
+
+- Consent, real camera behaviour, and thermals.
+- Physical rotation, which only a person can perform.
+- `Screen → Camera → Screen`, specifically for the MediaProjection lifecycle:
+  a projection token's reuse rules have tightened in recent Android releases
+  and this sequence is where that bites.
+- Camera-to-camera on this device, to record whether
+  `getConcurrentCameraIds()` permits the pair and therefore which of the two
+  orders in §4 applies here.
 
 ## 9. Code changes
 
@@ -249,7 +410,9 @@ behaviour, thermals, and the physical rotation that only a person can perform.
 | `Main.cpp` | send whole desired state on change; accept status by revision |
 | `ReverseCapture.kt` | apply a whole mode: placement, permission, source, encoder, with rollback |
 | `MainActivity.kt` | own the placement moves and the permission prompt for a mode |
-| `ReverseSource.kt` | rotation from the physical device orientation |
+| `ReverseSource.kt` | rotation from the physical device orientation, with hysteresis; preflight separated from acquire |
+| `ReverseCaptureService.kt` | the serialized transition executor |
+| handshake | mirror-protocol version exchange |
 | `ReverseRenderer.cpp` | already rotates; keep |
 
 ## 10. Out of scope
@@ -257,3 +420,17 @@ behaviour, thermals, and the physical rotation that only a person can perform.
 Portrait control mapping, Arabic text injection, the resource benchmark, and
 Wi-Fi control remain where they are. They are listed in the decision document
 and none of them is blocked by this work.
+
+Four suggestions from review were considered and deliberately left out:
+
+- **Adaptive quality** driven by bandwidth or temperature. A real feature, and a
+  separate one. Adding a second thing that changes the profile while this
+  document is about making the first one trustworthy would undo the point.
+- **A capabilities exchange at connect**, letting the dashboard grey out
+  profiles the tablet cannot encode. Genuinely useful, and deferred rather than
+  rejected: it widens the protocol before the core has been proven on the
+  device, and truthful applied-reporting already prevents the harm — a profile
+  that cannot be met falls back and says so.
+- **A checksum in the reserved bytes.** TCP already covers this.
+- **Multiple tablets on one PC.** The connection manager rejects a second
+  device at admission today, and changing that is a different project.
