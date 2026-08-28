@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -135,6 +136,36 @@ class ReverseCaptureService : Service() {
      * earns its keep here.
      */
     @Volatile var pendingFreshProjection: MediaProjection? = null
+
+    /**
+     * Turns a consent result into a MediaProjection, from inside the service.
+     *
+     * This has to happen here rather than in the activity's result callback.
+     * Android 14 requires a foreground service of type mediaProjection to
+     * already be running before getMediaProjection() is called, and enforces it
+     * by throwing SecurityException - which, raised from an activity-result
+     * callback, is not a failed start but a dead process. The activity cannot
+     * know when this service reached the foreground; the service can, so it
+     * makes the call.
+     *
+     * Returns false if the projection could not be created, leaving the
+     * transition to report a refusal rather than taking the app down with it.
+     */
+    fun acceptProjectionConsent(resultCode: Int, data: Intent): Boolean {
+        ensureForeground()
+        return try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            pendingFreshProjection = manager.getMediaProjection(resultCode, data)
+            pendingFreshProjection != null
+        } catch (e: Exception) {
+            // SecurityException here means the foreground service was not
+            // accepted as one of the mediaProjection type; anything else means
+            // the token was refused. Neither is worth a crash.
+            android.util.Log.e("SuperClone_Service", "getMediaProjection refused: ${e.message}")
+            pendingFreshProjection = null
+            false
+        }
+    }
 
     /**
      * Which MIRROR_REASON_* [startFor] most recently failed for. Set just

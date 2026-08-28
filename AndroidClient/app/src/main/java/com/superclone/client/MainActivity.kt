@@ -295,9 +295,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (result.resultCode != Activity.RESULT_OK || data == null) {
             projectionGranted = false
         } else {
-            val manager = getSystemService(MediaProjectionManager::class.java)
-            reverseService?.pendingFreshProjection = manager.getMediaProjection(result.resultCode, data)
-            projectionGranted = true
+            // Hand the service the consent token, NOT a projection built from
+            // it. Android 14 refuses getMediaProjection() unless a foreground
+            // service of type mediaProjection is already running, and it
+            // refuses by throwing SecurityException from the activity-result
+            // callback - which killed the app outright rather than failing the
+            // start. The service is the only thing that knows when it is
+            // foreground, so it is the only thing that can safely make the call.
+            projectionGranted = reverseService?.acceptProjectionConsent(result.resultCode, data) == true
         }
         projectionLatch?.countDown()
     }
