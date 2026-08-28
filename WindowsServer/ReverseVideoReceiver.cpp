@@ -195,6 +195,24 @@ bool ReverseVideoReceiver::RenegotiateOutputType() {
             if (SUCCEEDED(hr)) {
                 UINT32 width = 0, height = 0;
                 MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height);
+                // H.264 codes in 16-pixel macroblocks, so 1080 arrives as a
+                // 1088-tall buffer with eight rows of padding. The decoder
+                // reports the padded size; the picture is the aperture. Passing
+                // the padded height on is what made softcam refuse the camera
+                // at "1920x1088", and it would have put eight rows of nothing
+                // along the bottom of every frame if it had accepted it.
+                MFVideoArea aperture{};
+                UINT32 apertureBytes = 0;
+                if (SUCCEEDED(type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                            reinterpret_cast<UINT8*>(&aperture),
+                                            sizeof(aperture), &apertureBytes))
+                    && apertureBytes == sizeof(aperture)
+                    && aperture.Area.cx > 0 && aperture.Area.cy > 0
+                    && UINT32(aperture.Area.cx) <= width
+                    && UINT32(aperture.Area.cy) <= height) {
+                    width = UINT32(aperture.Area.cx);
+                    height = UINT32(aperture.Area.cy);
+                }
                 if (width && height && (width != m_Width || height != m_Height)) {
                     m_Width = width;
                     m_Height = height;

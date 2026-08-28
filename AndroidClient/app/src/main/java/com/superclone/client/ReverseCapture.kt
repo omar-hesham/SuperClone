@@ -150,8 +150,23 @@ class ReverseCapture(
         keepSession: Boolean = false,
     ): Boolean {
         stopRequested.set(false)
-        val choice = chooseEncoder(mirrorProfile)
+        var choice = chooseEncoder(mirrorProfile)
             ?: return failStart("No AVC surface encoder supports profile $mirrorProfile", keepSession)
+
+        // Ask the source what it can really deliver before building anything.
+        // The profile names a target; a camera answers with the nearest size it
+        // owns, and the encoder must be configured for that rather than for the
+        // target - a mismatch fails the capture session with no useful error.
+        val probe = makeSource(mirrorSource)
+        if (probe != null) {
+            val fit = probe.preferredSize(choice.width, choice.height)
+            if (fit.width != choice.width || fit.height != choice.height) {
+                Log.i(tag, "Source offers ${fit.width}x${fit.height} for ${choice.width}x${choice.height}")
+                choice = chooseEncoderForSize(mirrorProfile, fit.width, fit.height)
+                    ?: return failStart(
+                        "No encoder for the size ${probe.label} offers", keepSession)
+            }
+        }
         val codec = try {
             MediaCodec.createByCodecName(choice.name)
         } catch (e: Exception) {
@@ -429,12 +444,24 @@ class ReverseCapture(
      * Each profile now brings its own candidates, largest first, so a fallback
      * still lands somewhere sensible when the preferred size is unsupported.
      */
-    private fun chooseEncoder(mirrorProfile: Int): EncoderChoice? {
+    /**
+     * Same selection, but for one size the source has already committed to.
+     * Used when a camera answers `preferredSize` with something other than the
+     * profile's target: the encoder has to match the source exactly or the
+     * capture session will not configure.
+     */
+    private fun chooseEncoderForSize(mirrorProfile: Int, w: Int, h: Int): EncoderChoice? =
+        chooseEncoder(mirrorProfile, arrayOf(w to h))
+
+    private fun chooseEncoder(
+        mirrorProfile: Int,
+        sizeOverride: Array<Pair<Int, Int>>? = null,
+    ): EncoderChoice? {
         // 1280x800 is this panel's aspect and, at 60, the only rate the software
         // encoder genuinely sustains. 1920x1080@60 is rejected outright by
         // areSizeAndRateSupported, which is why MAX asks for what is achievable
         // instead of naming a number it cannot hold.
-        val sizes = when (mirrorProfile) {
+        val sizes = sizeOverride ?: when (mirrorProfile) {
             Protocol.MIRROR_PROFILE_SMOOTH -> arrayOf(
                 1280 to 800, 1280 to 720, 1152 to 720, 1024 to 640, 960 to 600,
             )

@@ -44,6 +44,18 @@ interface ReverseSource {
      * its sensor is mounted relative to how the device is being held.
      */
     val rotationDegrees: Int get() = 0
+
+    /**
+     * The size this source can actually deliver closest to [width] x [height],
+     * asked before the encoder is configured.
+     *
+     * A screen can be captured at whatever size it is asked for. A camera
+     * cannot: it offers a fixed list, and configuring the encoder for a size
+     * the camera does not have makes the capture session fail outright - which
+     * is what "Capture session configuration failed" was, a 1280x800 encoder
+     * facing a camera whose nearest offer was 1280x720.
+     */
+    fun preferredSize(width: Int, height: Int): Size = Size(width, height)
 }
 
 /**
@@ -99,10 +111,28 @@ class CameraSource(
     @Volatile private var sensorRotation = 0
     override val rotationDegrees: Int get() = sensorRotation
 
+    override fun preferredSize(width: Int, height: Int): Size {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        return try {
+            val id = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
+            } ?: return Size(width, height)
+            val map = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: return Size(width, height)
+            chooseSize(map, width, height)
+        } catch (_: Exception) {
+            Size(width, height)
+        }
+    }
+
     private val tag = "SuperClone_${label.split("-").joinToString("") { it.capitalizeFirst() }}"
 
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
+    // Counted down by onClosed, so stop() can wait for the hardware to be
+    // genuinely released rather than merely asked to release.
+    @Volatile private var closedLatch: java.util.concurrent.CountDownLatch? = null
 
     // Camera2 delivers its callbacks on the handler we give it, and start()
     // blocks until the session is configured. Handing it the main looper - as
@@ -234,7 +264,13 @@ class CameraSource(
             }
         }
 
+        closedLatch = java.util.concurrent.CountDownLatch(1)
         val deviceCallback = object : CameraDevice.StateCallback() {
+            override fun onClosed(device: CameraDevice) {
+                // The hardware is genuinely free only now. stop() waits here.
+                closedLatch?.countDown()
+            }
+
             override fun onOpened(device: CameraDevice) {
                 cameraDevice = device
                 try {
@@ -300,10 +336,29 @@ class CameraSource(
         // to the device, so releasing the device first would leak it.
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
-        try { cameraDevice?.close() } catch (_: Exception) {}
+
+        // close() returns immediately and the camera is released later, on the
+        // callback thread. Returning here without waiting is why switching
+        // between the front and back camera failed: the next open ran while
+        // this one still held the hardware, and the service answered
+        // CAMERA_IN_USE - "Higher-priority client using camera". Wait for
+        // onClosed before telling the caller the camera is free.
+        val device = cameraDevice
         cameraDevice = null
-        // After the device is closed no further callbacks can arrive, so the
-        // thread that would have run them can go.
+        if (device != null) {
+            val closed = closedLatch
+            try { device.close() } catch (_: Exception) {}
+            val done = try {
+                closed?.await(CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS) ?: true
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); false
+            }
+            if (!done) Log.w(tag, "camera did not report closed within ${CLOSE_TIMEOUT_MS}ms")
+        }
+        closedLatch = null
+
+        // No further callbacks can arrive now, so the thread that would have
+        // run them can go.
         cameraThread?.quitSafely()
         cameraThread = null
         callbackHandler = null
@@ -319,6 +374,7 @@ class CameraSource(
 
     private companion object {
         const val CONFIGURE_TIMEOUT_MS = 5_000L
+        const val CLOSE_TIMEOUT_MS = 3_000L
     }
 
     /**
