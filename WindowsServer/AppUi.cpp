@@ -111,18 +111,26 @@ void DrawStatus(HWND hwnd, HDC dc) {
     const bool connected = s.clientConnected.load();
     const bool paused = s.pauseRequested.load();
     const bool mirroring = s.mirrorState.load() == 1;
+    const bool mirrorPending = s.mirrorPending.load();
 
-    // Headline: the one thing worth reading from across the room.
+    // Headline: the one thing worth reading from across the room. A request in
+    // flight says so - it used to read as though the mirror had already changed,
+    // which is how the window ended up claiming a mirror that never started.
     SelectObject(dc, g_FontBig);
-    if (mirroring) {
+    if (mirrorPending) {
+        SetTextColor(dc, RGB(230, 180, 60));
+    } else if (mirroring) {
         SetTextColor(dc, RGB(90, 210, 120));
     } else {
         SetTextColor(dc, connected ? (paused ? RGB(230, 180, 60) : RGB(90, 210, 120))
                                    : RGB(190, 90, 90));
     }
-    const wchar_t* headline = mirroring ? L"Mirroring tablet"
-                                        : (!connected ? L"Waiting for the tablet"
-                                                      : (paused ? L"Paused" : L"Connected"));
+    const wchar_t* headline =
+        mirrorPending ? (s.mirrorDesired.load() ? L"Starting the mirror…"
+                                                : L"Stopping the mirror…")
+                      : (mirroring ? L"Mirroring tablet"
+                                   : (!connected ? L"Waiting for the tablet"
+                                                 : (paused ? L"Paused" : L"Connected")));
     TextOutW(dc, 24, 20, headline, int(wcslen(headline)));
 
     SelectObject(dc, g_Font);
@@ -337,11 +345,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // does not emit WM_COMMAND, so re-applying the same state every tick is
         // safe, yet doing so while the user's click is still in flight (mirror
         // state lags the request) would yank the radio back off their choice.
-        const int mirror = s.mirrorState.load();
-        const int wantRadio = mirror ? kIdDirToPc : kIdDirToTablet;
-        if (wantRadio != g_LastMirrorRadio) {
-            CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc, wantRadio);
-            g_LastMirrorRadio = wantRadio;
+        // While a request is pending the user's click stands - that is what the
+        // pending headline is telling them. Once it resolves, whether by the
+        // tablet answering, timing out, or failing to send, the radio follows
+        // the applied state, so a request that did not happen rolls itself back
+        // instead of leaving the window asserting something untrue.
+        if (!s.mirrorPending.load()) {
+            const int mirror = s.mirrorState.load();
+            const int wantRadio = mirror ? kIdDirToPc : kIdDirToTablet;
+            if (wantRadio != g_LastMirrorRadio) {
+                CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc, wantRadio);
+                g_LastMirrorRadio = wantRadio;
+            }
         }
         wchar_t tip[128];
         if (!s.clientConnected.load()) wcscpy_s(tip, L"SuperClone - waiting for the tablet");

@@ -511,7 +511,13 @@ int main(int argc, char* argv[]) {
                 reverseSink.OnControl(reason, detail);
             },
             [](uint8_t state) {
-                Status().mirrorState.store(state ? 1 : 0);
+                // The tablet is the authority on whether it is capturing. Its
+                // answer ends any pending request and becomes the applied state;
+                // the desired value follows it so the window stops disagreeing.
+                const int applied = state ? 1 : 0;
+                Status().mirrorState.store(applied);
+                Status().mirrorDesired.store(applied);
+                Status().mirrorPending.store(false);
                 Status().SetText(&Status().note,
                                  state ? "Tablet mirroring to PC" : "Mirror stopped");
                 std::cout << "[mirror] status " << (state ? "capturing" : "stopped")
@@ -684,6 +690,9 @@ int main(int argc, char* argv[]) {
     auto testStatWindowStart = std::chrono::steady_clock::now();
     auto captureRetryAt = std::chrono::steady_clock::now();  // hot-plug re-acquire pacing
     bool reverseSessionWasConnected = false;
+    // A mirror request the tablet has not answered by this point is treated as
+    // lost. Without it a request that vanished left the window pending forever.
+    auto mirrorRequestDeadline = std::chrono::steady_clock::now();
 
     auto revStatWindowStart = std::chrono::steady_clock::now();
     while (g_Running) {
@@ -712,6 +721,30 @@ int main(int argc, char* argv[]) {
                 reverseConnected,
                 reverseConnected ? "" : "Reverse session disconnected");
             reverseSessionWasConnected = reverseConnected;
+
+            // Losing the session invalidates "capturing" no matter what the last
+            // status byte said. The tablet cannot tell us it stopped over a link
+            // that is gone, and forward encoding is gated on this value - so
+            // believing a stale 1 left the drawing display frozen with no
+            // mirror to show for it.
+            if (!reverseConnected && Status().mirrorState.exchange(0) == 1) {
+                Status().mirrorDesired.store(0);
+                Status().mirrorPending.store(false);
+                Status().SetText(&Status().note, "Mirror ended - tablet disconnected");
+                std::cout << "[mirror] session lost while capturing - forward resumes"
+                          << std::endl;
+            }
+        }
+
+        // A request the tablet never answered must not leave the window pending.
+        if (Status().mirrorPending.load()
+            && std::chrono::steady_clock::now() > mirrorRequestDeadline) {
+            Status().mirrorPending.store(false);
+            Status().mirrorDesired.store(Status().mirrorState.load());
+            Status().SetText(&Status().note, "The tablet did not answer - mirror unchanged");
+            std::cerr << "[mirror] request timed out - rolled back to "
+                      << (Status().mirrorState.load() ? "capturing" : "stopped")
+                      << std::endl;
         }
 
         // K1b: lazily bring up the live control channel with the mirror. The
@@ -766,11 +799,26 @@ int main(int argc, char* argv[]) {
                           << std::endl;
             }
             if (Status().directionRequest.load() >= 0) {
-                const int want = Status().directionRequest.load();
-                connectionMgr.SendMirrorRequest(uint8_t(want));
-                Status().directionRequest.store(-1);
-                std::cout << "[mirror] request " << (want ? "start" : "stop")
-                          << std::endl;
+                const int want = Status().directionRequest.exchange(-1);
+                const unsigned id = Status().mirrorRequestId.fetch_add(1) + 1;
+                if (connectionMgr.SendMirrorRequest(uint8_t(want))) {
+                    Status().mirrorDesired.store(want);
+                    Status().mirrorPending.store(true);
+                    mirrorRequestDeadline = std::chrono::steady_clock::now()
+                                          + std::chrono::seconds(8);
+                    std::cout << "[mirror] request #" << id
+                              << " " << (want ? "start" : "stop") << std::endl;
+                } else {
+                    // The request never reached the tablet. Say so instead of
+                    // leaving the window showing a choice that did not happen.
+                    Status().mirrorPending.store(false);
+                    Status().mirrorDesired.store(Status().mirrorState.load());
+                    Status().SetText(&Status().note,
+                                     "Could not reach the tablet - mirror unchanged");
+                    std::cerr << "[mirror] request #" << id << " "
+                              << (want ? "start" : "stop")
+                              << " could not be sent" << std::endl;
+                }
             }
             switch (Status().quality.load()) {
             case 1:  encodeScale = 0.75; break;

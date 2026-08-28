@@ -29,11 +29,26 @@ struct StatusBoard {
     std::atomic<bool> quitRequested{ false };
 
     // Reverse-mirror (tablet screen -> PC window) direction control.
-    // mirrorState: 0 stopped, 1 capturing (set by the mirror-status handler).
-    // directionRequest: -1 none, 0 request stop, 1 request start. The UI thread
-    // stores a request here; Main's loop sends it (no networking from the UI
-    // thread) and resets it to -1.
+    //
+    // Three values, because conflating them is what let the window claim a
+    // mirror that was not running. A click is a *request*; the tablet deciding
+    // it is capturing is the *applied* state; and only the applied state may
+    // pause forward encoding.
+    //
+    //   directionRequest : -1 none, 0 request stop, 1 request start. The UI
+    //                      thread stores a request here; Main's loop sends it
+    //                      (no networking from the UI thread) and resets it.
+    //   mirrorDesired    : the last request we actually got onto the wire.
+    //   mirrorState      : 0 stopped, 1 capturing - confirmed by the tablet.
+    //   mirrorPending    : a request is in flight and unconfirmed. The window
+    //                      shows this rather than pretending the click landed.
+    //   mirrorRequestId  : increments per request. The tablet echoes it, so a
+    //                      status belonging to a superseded request cannot flip
+    //                      the state back underneath a newer one.
     std::atomic<int>  mirrorState{ 0 };
+    std::atomic<int>  mirrorDesired{ 0 };
+    std::atomic<bool> mirrorPending{ false };
+    std::atomic<unsigned> mirrorRequestId{ 0 };
     std::atomic<int>  directionRequest{ -1 };
 
     // Settings the user can change while it runs. Applying them means rebuilding
