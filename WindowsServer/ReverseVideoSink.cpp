@@ -62,6 +62,7 @@ void ReverseVideoSink::Enqueue(
         }
         m_Queue.push_back(std::move(unit));
         ++m_Enqueued;
+        m_ReceivedBytes += len;
     }
     m_Wake.notify_one();
 }
@@ -129,6 +130,7 @@ ReverseSinkStats ReverseVideoSink::Stats() const {
     stats.presented = m_Renderer.PresentedFrames();
     stats.decoderErrors = m_Receiver.DecoderErrors();
     stats.presentationErrors = m_PresentationErrors.load();
+    stats.receivedBytes = m_ReceivedBytes.load();
     return stats;
 }
 

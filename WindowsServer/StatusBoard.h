@@ -16,6 +16,9 @@ struct StatusBoard {
     std::atomic<double> fps{ 0.0 };
     std::atomic<double> encodeMs{ 0.0 };
     std::atomic<double> mbits{ 0.0 };
+    // Reverse-mirror (tablet -> PC) live stats, populated from reverseSink.
+    std::atomic<double> revFps{ 0.0 };
+    std::atomic<double> revMbits{ 0.0 };
     std::atomic<unsigned> width{ 0 };
     std::atomic<unsigned> height{ 0 };
 

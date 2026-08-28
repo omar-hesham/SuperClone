@@ -110,13 +110,19 @@ void DrawStatus(HWND hwnd, HDC dc) {
     StatusBoard& s = Status();
     const bool connected = s.clientConnected.load();
     const bool paused = s.pauseRequested.load();
+    const bool mirroring = s.mirrorState.load() == 1;
 
     // Headline: the one thing worth reading from across the room.
     SelectObject(dc, g_FontBig);
-    SetTextColor(dc, connected ? (paused ? RGB(230, 180, 60) : RGB(90, 210, 120))
-                               : RGB(190, 90, 90));
-    const wchar_t* headline = !connected ? L"Waiting for the tablet"
-                                         : (paused ? L"Paused" : L"Connected");
+    if (mirroring) {
+        SetTextColor(dc, RGB(90, 210, 120));
+    } else {
+        SetTextColor(dc, connected ? (paused ? RGB(230, 180, 60) : RGB(90, 210, 120))
+                                   : RGB(190, 90, 90));
+    }
+    const wchar_t* headline = mirroring ? L"Mirroring tablet"
+                                        : (!connected ? L"Waiting for the tablet"
+                                                      : (paused ? L"Paused" : L"Connected"));
     TextOutW(dc, 24, 20, headline, int(wcslen(headline)));
 
     SelectObject(dc, g_Font);
@@ -134,20 +140,31 @@ void DrawStatus(HWND hwnd, HDC dc) {
     wchar_t buf[160];
 
     const std::string transport = s.GetText(&s.transport);
-    line(L"Connection", transport.empty() ? L"-" : Widen(transport));
+    if (mirroring) {
+        line(L"Connection", transport.empty() ? L"USB" : Widen(transport));
+    } else {
+        line(L"Connection", transport.empty() ? L"-" : Widen(transport));
+    }
 
     const std::string disp = s.GetText(&s.displayName);
     swprintf_s(buf, L"%s  %u x %u", disp.empty() ? L"-" : Widen(disp).c_str(),
                s.width.load(), s.height.load());
     line(L"Display", buf);
 
-    const std::string showing = s.GetText(&s.showingTarget);
-    line(L"Showing", showing.empty() ? L"-" : Widen(showing));
+    if (mirroring) {
+        line(L"Showing", L"Tablet screen -> PC");
+    } else {
+        const std::string showing = s.GetText(&s.showingTarget);
+        line(L"Showing", showing.empty() ? L"-" : Widen(showing));
+    }
 
     const std::string enc = s.GetText(&s.encoderName);
     line(L"Encoder", enc.empty() ? L"-" : Widen(enc));
 
-    if (connected && !paused) {
+    if (mirroring) {
+        swprintf_s(buf, L"%.0f fps   %.1f Mbit/s   (reverse)",
+                   s.revFps.load(), s.revMbits.load());
+    } else if (connected && !paused) {
         swprintf_s(buf, L"%.0f fps   %.1f Mbit/s   encode %.1f ms",
                    s.fps.load(), s.mbits.load(), s.encodeMs.load());
     } else {

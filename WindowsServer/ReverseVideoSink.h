@@ -23,6 +23,7 @@ struct ReverseSinkStats {
     uint64_t presented = 0;
     uint64_t decoderErrors = 0;
     uint64_t presentationErrors = 0;
+    uint64_t receivedBytes = 0;
 };
 
 // Socket callbacks only copy complete AUs into this bounded queue. Decoder,
@@ -78,6 +79,7 @@ private:
     std::atomic<uint64_t> m_Enqueued{ 0 };
     std::atomic<uint64_t> m_Dropped{ 0 };
     std::atomic<uint64_t> m_PresentationErrors{ 0 };
+    std::atomic<uint64_t> m_ReceivedBytes{ 0 };
     uint32_t m_LastFedSequence = 0;
     uint64_t m_LastDecoderErrors = 0;
     std::function<void()> m_RequestIdr;

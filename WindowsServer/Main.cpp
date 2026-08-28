@@ -657,6 +657,7 @@ int main(int argc, char* argv[]) {
     bool pendingDirty = false;  // a captured change still waiting for the fps gate
     bool sessionWasActive = false;
     uint64_t statFrames = 0, statBytes = 0;
+    uint64_t lastRevPresented = 0, lastRevReceived = 0;
     uint64_t statEncodeCalls = 0, statEncodeUs = 0, statSendUs = 0;
     std::vector<uint64_t> statEncodeSamplesUs;
     uint64_t statCaptureAcquires = 0, statCaptureTimeouts = 0, statSourcePresents = 0;
@@ -1080,6 +1081,15 @@ int main(int argc, char* argv[]) {
                 Status().fps.store(statFrames / secs);
                 Status().mbits.store((statBytes * 8.0 / secs) / 1e6);
                 Status().encodeMs.store((statEncodeUs / encodedN) / 1000.0);
+
+                // Reverse-mirror (tablet -> PC) live stats from the sink deltas.
+                const ReverseSinkStats revStats = reverseSink.Stats();
+                const double revFps = (revStats.presented - lastRevPresented) / secs;
+                const double revMbits = ((revStats.receivedBytes - lastRevReceived) * 8.0 / secs) / 1e6;
+                Status().revFps.store(revFps > 0 ? revFps : 0.0);
+                Status().revMbits.store(revMbits > 0 ? revMbits : 0.0);
+                lastRevPresented = revStats.presented;
+                lastRevReceived = revStats.receivedBytes;
                 std::cout << "[video] " << statFrames / secs << " fps, "
                           << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s"
                           << " | capture " << statCaptureAcquires / secs << "/s"
