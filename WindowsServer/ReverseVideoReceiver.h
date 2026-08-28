@@ -31,6 +31,8 @@ public:
 
 private:
     bool CreateDecoder();
+    bool CreateSoftwareDecoder();
+    bool ConfigureDecoder();
     bool ConfigureInput();
     bool RenegotiateOutputType();
     bool WaitForInputCredit(DWORD timeoutMs);

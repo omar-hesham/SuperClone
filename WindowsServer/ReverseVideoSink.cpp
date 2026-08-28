@@ -179,9 +179,11 @@ void ReverseVideoSink::LogDiagnostics() {
 
 void ReverseVideoSink::WorkerLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Software decode is deliberate on this Gen9 Intel host so it cannot
-    // contend with the forward Quick Sync encoder. Keep it below the forward
-    // pipeline in the CPU scheduler as well; the queue is explicitly droppable.
+    // The reverse receiver now prefers the hardware H.264 decoder (bound to the
+    // renderer's shared D3D11 device). That is safe here because the Tablet->PC
+    // mirror pauses the forward Quick Sync encoder, so there is no device
+    // contention. The software MFT remains an explicit fallback. Keep this worker
+    // below the forward pipeline in the CPU scheduler; the queue is droppable.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     std::wstring forbidden;
     {

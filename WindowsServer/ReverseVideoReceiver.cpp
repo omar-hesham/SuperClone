@@ -39,27 +39,32 @@ bool ReverseVideoReceiver::Initialize(
 
 bool ReverseVideoReceiver::CreateDecoder() {
     MFT_REGISTER_TYPE_INFO input{ MFMediaType_Video, MFVideoFormat_H264 };
+    // Prefer the HARDWARE H.264 decoder. In Tablet->PC mirror mode the forward
+    // Quick Sync ENCODER is paused (Main gates forward encode on mirrorState==0),
+    // so the hardware decoder is idle and runs unconstrained - it easily sustains
+    // the 60 fps reverse stream, whereas the software MFT decodes at ~20 fps on
+    // this Gen9 host. We enumerate hardware (sync+async) first and keep the
+    // software MFT as an explicit fallback if no hardware decoder initializes.
     IMFActivate** activates = nullptr;
     UINT count = 0;
-    // Prefer the synchronous software decoder. On this Gen9 Intel machine the
-    // hardware decoder shares Quick Sync with the latency-sensitive forward
-    // encoder and raises its p90 sharply during a long reverse session.
     HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
-                           MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                           MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT |
+                           MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                            &input, nullptr, &activates, &count);
-    if (FAILED(hr) || count == 0) {
-        if (activates) CoTaskMemFree(activates);
-        activates = nullptr;
+    bool tryHardware = SUCCEEDED(hr) && count > 0;
+    if (!tryHardware) {
+        if (activates) { CoTaskMemFree(activates); activates = nullptr; }
         count = 0;
         hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
-                       MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                       MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+                       MFT_ENUM_FLAG_SORTANDFILTER,
                        &input, nullptr, &activates, &count);
-        m_HardwareDecoder = SUCCEEDED(hr) && count > 0;
     }
     if (FAILED(hr) || count == 0) {
         DecoderError("MFTEnumEx", FAILED(hr) ? hr : MF_E_TOPO_CODEC_NOT_FOUND);
         return false;
     }
+
     WCHAR* friendlyName = nullptr;
     UINT32 friendlyLength = 0;
     activates[0]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendlyName, &friendlyLength);
@@ -69,15 +74,49 @@ bool ReverseVideoReceiver::CreateDecoder() {
     CoTaskMemFree(activates);
     if (FAILED(hr) || !m_Decoder) {
         if (friendlyName) CoTaskMemFree(friendlyName);
+        if (tryHardware) {
+            // Hardware MFT enumerated but failed to initialize; fall back to software.
+            std::cout << "[reverse-decoder] hardware unavailable, using software" << std::endl;
+            return CreateSoftwareDecoder();
+        }
         DecoderError("ActivateObject", hr);
         return false;
     }
+    m_HardwareDecoder = tryHardware;
     if (friendlyName) {
         std::wcout << L"[reverse-decoder] using " << friendlyName
-                   << (m_HardwareDecoder ? L" (hardware fallback)" : L" (software)") << std::endl;
+                   << (m_HardwareDecoder ? L" (hardware)" : L" (software)") << std::endl;
         CoTaskMemFree(friendlyName);
     }
+    return ConfigureDecoder();
+}
 
+bool ReverseVideoReceiver::CreateSoftwareDecoder() {
+    MFT_REGISTER_TYPE_INFO input{ MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** activates = nullptr;
+    UINT count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                           MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+                           MFT_ENUM_FLAG_SORTANDFILTER,
+                           &input, nullptr, &activates, &count);
+    if (FAILED(hr) || count == 0) {
+        DecoderError("MFTEnumEx(software)", FAILED(hr) ? hr : MF_E_TOPO_CODEC_NOT_FOUND);
+        return false;
+    }
+    hr = activates[0]->ActivateObject(__uuidof(IMFTransform),
+                                      reinterpret_cast<void**>(&m_Decoder));
+    for (UINT i = 0; i < count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+    if (FAILED(hr) || !m_Decoder) {
+        DecoderError("ActivateObject(software)", hr);
+        return false;
+    }
+    m_HardwareDecoder = false;
+    std::cout << "[reverse-decoder] using software decoder" << std::endl;
+    return ConfigureDecoder();
+}
+
+bool ReverseVideoReceiver::ConfigureDecoder() {
     IMFAttributes* attributes = nullptr;
     if (SUCCEEDED(m_Decoder->GetAttributes(&attributes))) {
         UINT32 async = FALSE;
@@ -94,7 +133,12 @@ bool ReverseVideoReceiver::CreateDecoder() {
     }
 
     if (m_HardwareDecoder) {
-        hr = MFCreateDXGIDeviceManager(&m_DeviceResetToken, &m_DeviceManager);
+        // Bind the decoder to the renderer's shared D3D11 device via a DXGI
+        // device manager so its output is NV12 D3D11 textures (zero CPU readback),
+        // which the existing VideoProcessor path already consumes. The renderer's
+        // device already enables D3D11_CREATE_DEVICE_VIDEO_SUPPORT and the
+        // ID3D11Multithread guard, so we reuse it rather than create a second device.
+        HRESULT hr = MFCreateDXGIDeviceManager(&m_DeviceResetToken, &m_DeviceManager);
         if (SUCCEEDED(hr)) {
             hr = m_DeviceManager->ResetDevice(m_Device, m_DeviceResetToken);
             if (SUCCEEDED(hr)) {
@@ -102,14 +146,20 @@ bool ReverseVideoReceiver::CreateDecoder() {
                     MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(m_DeviceManager));
             }
         }
-        if (FAILED(hr)) ReleaseCom(m_DeviceManager);
+        if (FAILED(hr)) {
+            ReleaseCom(m_DeviceManager);
+            std::cerr << "[reverse-decoder] D3D manager bind failed 0x"
+                      << std::hex << uint32_t(hr) << std::dec
+                      << "; decoder will fall back to CPU NV12 output" << std::endl;
+        }
     }
     if (!ConfigureInput()) return false;
     RenegotiateOutputType(); // Some MFTs expose it now; others signal STREAM_CHANGE later.
     m_Decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     m_Decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (m_Async) PumpAsyncEvents(250);
-    std::cout << "[reverse-decoder] ready contract=" << (m_Async ? "async" : "sync") << std::endl;
+    std::cout << "[reverse-decoder] ready contract=" << (m_Async ? "async" : "sync")
+              << (m_HardwareDecoder ? " source=dxgi-nv12" : " source=cpu-nv12") << std::endl;
     return true;
 }
 
@@ -119,7 +169,7 @@ bool ReverseVideoReceiver::ConfigureInput() {
     if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, 30, 1);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, 60, 1);
     if (SUCCEEDED(hr)) hr = m_Decoder->SetInputType(0, type, 0);
     ReleaseCom(type);
     if (FAILED(hr)) DecoderError("SetInputType(H264)", hr);
@@ -196,8 +246,8 @@ bool ReverseVideoReceiver::FeedAccessUnit(
         hr = buffer->SetCurrentLength(DWORD(len));
     }
     if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(LONGLONG(sequence) * 333333LL);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(333333LL);
+    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(LONGLONG(sequence) * 166666LL);
+    if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(166666LL);
     if (SUCCEEDED(hr) && configAndIdr) hr = sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
     if (SUCCEEDED(hr)) hr = m_Decoder->ProcessInput(0, sample, 0);
     if (hr == MF_E_NOTACCEPTING && !m_Async) {
