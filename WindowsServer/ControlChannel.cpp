@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "Transport/AdbProcess.h"
 
@@ -444,21 +445,7 @@ bool ControlChannel::SendPointer(uint8_t type, float nx, float ny, float pressur
     buf[7] = stylus ? 0x01 : 0x00;
     buf[8] = 0x00;
 
-    std::lock_guard<std::mutex> lock(m_SendMutex);
-    if (m_Socket == INVALID_SOCKET) return false;
-
-    int total = 0;
-    while (total < static_cast<int>(sizeof(buf))) {
-        int n = send(m_Socket, reinterpret_cast<const char*>(buf) + total,
-                     static_cast<int>(sizeof(buf)) - total, 0);
-        if (n <= 0) {
-            std::cerr << "[control] send failed: " << WSAGetLastError() << std::endl;
-            m_Connected = false;
-            return false;
-        }
-        total += n;
-    }
-    return true;
+    return SendAll(buf, sizeof(buf));
 }
 
 bool ControlChannel::SendSetDisplay(int w, int h) {
@@ -476,21 +463,56 @@ bool ControlChannel::SendSetDisplay(int w, int h) {
     buf[7] = 0x00;
     buf[8] = 0x00;
 
+    return SendAll(buf, sizeof(buf));
+}
+
+bool ControlChannel::SendAll(const uint8_t* data, size_t len) {
     std::lock_guard<std::mutex> lock(m_SendMutex);
     if (m_Socket == INVALID_SOCKET) return false;
 
-    int total = 0;
-    while (total < static_cast<int>(sizeof(buf))) {
-        int n = send(m_Socket, reinterpret_cast<const char*>(buf) + total,
-                     static_cast<int>(sizeof(buf)) - total, 0);
+    size_t total = 0;
+    while (total < len) {
+        int n = send(m_Socket, reinterpret_cast<const char*>(data) + total,
+                     static_cast<int>(len - total), 0);
         if (n <= 0) {
-            std::cerr << "[control] send-set-display failed: " << WSAGetLastError() << std::endl;
+            std::cerr << "[control] send failed: " << WSAGetLastError() << std::endl;
             m_Connected = false;
             return false;
         }
-        total += n;
+        total += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool ControlChannel::SendKey(uint16_t androidKeyCode, uint8_t action, uint8_t meta) {
+    if (!m_Connected.load()) return false;
+
+    uint8_t buf[9];
+    buf[0] = 6;                                          // TYPE_KEY
+    buf[1] = static_cast<uint8_t>((androidKeyCode >> 8) & 0xFF);
+    buf[2] = static_cast<uint8_t>(androidKeyCode & 0xFF);
+    buf[3] = static_cast<uint8_t>(action & 0xFF);
+    buf[4] = static_cast<uint8_t>(meta & 0xFF);
+    buf[5] = 0x00;
+    buf[6] = 0x00;
+    buf[7] = 0x00;
+    buf[8] = 0x00;
+    return SendAll(buf, sizeof(buf));
+}
+
+bool ControlChannel::SendText(const std::wstring& utf16) {
+    if (!m_Connected.load()) return false;
+    const std::string utf8 = WideToUtf8(utf16);
+    if (utf8.size() > 0xFFFF) return false;
+
+    const size_t len = utf8.size();
+    std::vector<uint8_t> buf;
+    buf.reserve(3 + len);
+    buf.push_back(7);                                    // TYPE_TEXT
+    buf.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(len & 0xFF));
+    for (unsigned char c : utf8) buf.push_back(c);
+    return SendAll(buf.data(), buf.size());
 }
 
 void ControlChannel::RotationPoller() {

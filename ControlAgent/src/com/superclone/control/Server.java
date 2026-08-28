@@ -5,7 +5,11 @@ import android.net.LocalSocket;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
+
+import java.nio.charset.StandardCharsets;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,7 +19,8 @@ import java.io.InputStream;
  *
  * Becomes a socket server over an abstract-namespace unix socket (reached from the
  * PC via `adb forward tcp:<p> localabstract:<socketName>`). It reads a binary
- * command stream (9 bytes, big-endian per command) and injects a continuous
+ * command stream (9 bytes, big-endian per command for types 0..6; type 7 TEXT
+ * is variable length) and injects a continuous
  * gesture (DOWN -> MOVE* -> UP / HOVER / CANCEL) using the same reflection path
  * as K0 (see {@link InjectorCore}).
  *
@@ -26,7 +31,8 @@ import java.io.InputStream;
 public final class Server {
 
     // Command layout (9 bytes, big-endian):
-    //   [0]      type      (0 DOWN, 1 MOVE, 2 UP, 3 HOVER, 4 CANCEL, 5 SET_DISPLAY)
+    //   [0]      type      (0 DOWN, 1 MOVE, 2 UP, 3 HOVER, 4 CANCEL, 5 SET_DISPLAY,
+    //                        6 KEY, 7 TEXT)
     //   [1..2]   nx        uint16  normalized x * 65535
     //   [3..4]   ny        uint16  normalized y * 65535
     //   [5..6]   pressure  uint16  pressure * 65535 (0..1)
@@ -39,6 +45,20 @@ public final class Server {
     //   It updates the pixel-mapping size used below and injects nothing. This
     //   lets the PC keep the mapping matched to the live rotation without a
     //   reconnect (the display size changes when the tablet rotates).
+    //
+    //   type 6 (KEY) - 9 bytes:
+    //     [1..2] keyCode  uint16  Android keyCode (e.g. 66 ENTER)
+    //     [3]    action   0 = down, 1 = up
+    //     [4]    meta     bit0 shift, bit1 ctrl, bit2 alt (-> KeyEvent meta)
+    //     [5..8] reserved
+    //
+    //   type 7 (TEXT) - variable length:
+    //     [1..2] length  uint16  number of UTF-8 bytes that follow
+    //     [3..]  utf8    that many UTF-8 bytes (a character sequence)
+    //   Each character is injected via KeyCharacterMap.getEvents() on the virtual
+    //   keyboard, so ASCII/Latin letters, digits and symbols work. Characters the
+    //   keymap cannot produce (e.g. Arabic) are skipped - full Unicode/Arabic
+    //   requires the tablet app's ClipboardManager paste path (follow-up).
     private static final int CMD_LEN = 9;
 
     private static final byte TYPE_DOWN = 0;
@@ -47,6 +67,8 @@ public final class Server {
     private static final byte TYPE_HOVER = 3;
     private static final byte TYPE_CANCEL = 4;
     private static final byte TYPE_SET_DISPLAY = 5;
+    private static final byte TYPE_KEY = 6;
+    private static final byte TYPE_TEXT = 7;
 
     private static final int MAX_CREATE_FAILS = 5;
 
@@ -139,32 +161,61 @@ public final class Server {
             return;
         }
 
-        final byte[] buf = new byte[CMD_LEN];
+        final byte[] typeBuf = new byte[1];
+        final byte[] cmdBuf = new byte[8];   // fixed 9-byte commands: bytes 1..8
+        final byte[] lenBuf = new byte[2];   // TYPE_TEXT length prefix
         long downTime = 0;
         boolean gestureActive = false;
         // One gesture is maintained across commands; downTime is captured on DOWN
         // and reused for every MOVE/UP so the framework sees a single stroke.
         while (true) {
+            // Read the type byte first. Types 0..6 are fixed 9-byte commands
+            // (type + 8 payload bytes); type 7 (TEXT) is variable length.
             try {
-                readFully(in, buf, CMD_LEN);
+                readFully(in, typeBuf, 1);
+            } catch (IOException e) {
+                System.err.println("client stream closed: " + e);
+                break;
+            }
+            final int type = typeBuf[0] & 0xFF;
+
+            // TYPE_TEXT: read the 2-byte length, then that many UTF-8 bytes, and
+            // inject each character via the virtual keyboard keymap. Kept out of
+            // the fixed 9-byte path entirely so the agent read loop handles both
+            // fixed and variable commands.
+            if (type == TYPE_TEXT) {
+                try {
+                    readFully(in, lenBuf, 2);
+                } catch (IOException e) {
+                    System.err.println("client stream closed (text len): " + e);
+                    break;
+                }
+                final int tlen = ((lenBuf[0] & 0xFF) << 8) | (lenBuf[1] & 0xFF);
+                final byte[] textBytes = new byte[tlen];
+                try {
+                    readFully(in, textBytes, tlen);
+                } catch (IOException e) {
+                    System.err.println("client stream closed (text body): " + e);
+                    break;
+                }
+                injectText(textBytes, ei);
+                continue;
+            }
+
+            // Fixed 9-byte command: read the remaining 8 payload bytes.
+            try {
+                readFully(in, cmdBuf, 8);
             } catch (IOException e) {
                 System.err.println("client stream closed: " + e);
                 break;
             }
 
-            final int type = buf[0] & 0xFF;
-            final int nx = ((buf[1] & 0xFF) << 8) | (buf[2] & 0xFF);
-            final int ny = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
-            final int pressureRaw = ((buf[5] & 0xFF) << 8) | (buf[6] & 0xFF);
-            final int flags = buf[7] & 0xFF;
-            // buf[8] reserved
-
             // SET_DISPLAY: update the live mapping size from the reinterpreted
             // payload and inject nothing. This must be handled before the
             // normalized->pixel math below, which depends on sDisplayW/H.
             if (type == TYPE_SET_DISPLAY) {
-                final int newW = ((buf[1] & 0xFF) << 8) | (buf[2] & 0xFF);
-                final int newH = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
+                final int newW = ((cmdBuf[0] & 0xFF) << 8) | (cmdBuf[1] & 0xFF);
+                final int newH = ((cmdBuf[2] & 0xFF) << 8) | (cmdBuf[3] & 0xFF);
                 if (newW > 0 && newH > 0) {
                     sDisplayW = newW;
                     sDisplayH = newH;
@@ -172,6 +223,33 @@ public final class Server {
                 }
                 continue;
             }
+
+            // TYPE_KEY: build a single KeyEvent and inject it through the SAME
+            // InjectorCore (injectInputEvent accepts InputEvent; KeyEvent IS one).
+            if (type == TYPE_KEY) {
+                final int keyCode = ((cmdBuf[0] & 0xFF) << 8) | (cmdBuf[1] & 0xFF);
+                final int action = cmdBuf[2] & 0xFF;
+                final int metaFlags = cmdBuf[3] & 0xFF;
+                final int metaState = metaFromFlags(metaFlags);
+                final long now = SystemClock.uptimeMillis();
+                try {
+                    final KeyEvent event = new KeyEvent(
+                            now, now, action, keyCode, 0 /*repeat*/, metaState,
+                            -1 /*deviceId*/, 0 /*scanCode*/, 0 /*flags*/,
+                            InputDevice.SOURCE_KEYBOARD);
+                    ei.inject(event, InjectorCore.INJECT_INPUT_EVENT_MODE_ASYNC);
+                } catch (Exception e) {
+                    System.err.println("key inject failed (code=" + keyCode
+                            + " action=" + action + "): " + e);
+                }
+                continue;
+            }
+
+            final int nx = ((cmdBuf[0] & 0xFF) << 8) | (cmdBuf[1] & 0xFF);
+            final int ny = ((cmdBuf[2] & 0xFF) << 8) | (cmdBuf[3] & 0xFF);
+            final int pressureRaw = ((cmdBuf[4] & 0xFF) << 8) | (cmdBuf[5] & 0xFF);
+            final int flags = cmdBuf[6] & 0xFF;
+            // cmdBuf[7] reserved
 
             final boolean stylus = (flags & 0x01) != 0;
             final float pressure = pressureRaw / 65535.0f;
@@ -247,6 +325,44 @@ public final class Server {
         }
 
         safeClose(client);
+    }
+
+    // Map the PC's compact meta flags (bit0 shift, bit1 ctrl, bit2 alt) to the
+    // KeyEvent META_* constants the framework expects.
+    private static int metaFromFlags(int f) {
+        int m = 0;
+        if ((f & 0x01) != 0) m |= KeyEvent.META_SHIFT_ON;
+        if ((f & 0x02) != 0) m |= KeyEvent.META_CTRL_ON;
+        if ((f & 0x04) != 0) m |= KeyEvent.META_ALT_ON;
+        return m;
+    }
+
+    // Inject a UTF-8 text payload character by character. The virtual keyboard
+    // keymap covers the characters getEvents() can produce (ASCII/Latin letters,
+    // digits, symbols, punctuation). Characters it cannot produce (e.g. Arabic)
+    // are skipped here - full Unicode/Arabic needs the tablet app's clipboard
+    // paste path, which is a follow-up and intentionally deferred.
+    private static void injectText(byte[] utf8, InjectorCore.EventInjector ei) {
+        final String s = new String(utf8, StandardCharsets.UTF_8);
+        final KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        int i = 0;
+        while (i < s.length()) {
+            final int cp = s.codePointAt(i);
+            final char[] chars = Character.toChars(cp);
+            final KeyEvent[] events = kcm.getEvents(chars);
+            if (events == null) {
+                System.out.println("TEXT skip unmapped cp=0x" + Integer.toHexString(cp));
+            } else {
+                for (KeyEvent ev : events) {
+                    try {
+                        ei.inject(ev, InjectorCore.INJECT_INPUT_EVENT_MODE_ASYNC);
+                    } catch (Exception e) {
+                        System.err.println("text inject failed: " + e);
+                    }
+                }
+            }
+            i += chars.length;
+        }
     }
 
     private static void readFully(InputStream in, byte[] buf, int len) throws IOException {

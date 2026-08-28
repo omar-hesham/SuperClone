@@ -29,6 +29,15 @@ public:
     // coordinates mapped into the letterboxed video rect.
     void SetPointerSink(std::function<void(uint8_t type, float nx, float ny,
                                            float pressure, bool stylus)> fn);
+
+    // K2 keyboard -> tablet. m_OnKey carries non-character keys (Enter, Backspace,
+    // arrows, Tab, Esc, Del, Home, End) and any key pressed with Ctrl/Alt held
+    // (so combos like Ctrl+C work), as Android keyCodes with down/up + meta.
+    // m_OnText carries plain printable text (letters, digits, space, and Unicode)
+    // which the PC sends as a TYPE_TEXT run to the agent.
+    void SetKeySink(std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn);
+    void SetTextSink(std::function<void(const std::wstring&)> fn);
+
     void ShowDisconnected(const std::string& reason);
     void SetForbiddenMonitor(const std::wstring& deviceName);
 
@@ -81,6 +90,8 @@ private:
     int m_DestW = 0;
     int m_DestH = 0;
     std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> m_OnPointer;
+    std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> m_OnKey;
+    std::function<void(const std::wstring&)> m_OnText;
 
     ID3D11Texture2D* m_DrmStaging = nullptr;
     UINT m_DrmStagingW = 0;

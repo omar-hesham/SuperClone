@@ -110,6 +110,21 @@ void ReverseVideoSink::SetPointerSink(
         });
 }
 
+void ReverseVideoSink::SetKeySink(
+        std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn) {
+    m_Renderer.SetKeySink(
+        [this, fn = std::move(fn)](uint16_t keyCode, uint8_t action, uint8_t meta) {
+            if (m_ControlEnabled && fn) fn(keyCode, action, meta);
+        });
+}
+
+void ReverseVideoSink::SetTextSink(std::function<void(const std::wstring&)> fn) {
+    m_Renderer.SetTextSink(
+        [this, fn = std::move(fn)](const std::wstring& text) {
+            if (m_ControlEnabled && fn) fn(text);
+        });
+}
+
 void ReverseVideoSink::RequestIdr() {
     const auto now = std::chrono::steady_clock::now();
     if (now - m_LastIdrRequest < std::chrono::milliseconds(300)) return;
@@ -132,6 +147,34 @@ ReverseSinkStats ReverseVideoSink::Stats() const {
     stats.presentationErrors = m_PresentationErrors.load();
     stats.receivedBytes = m_ReceivedBytes.load();
     return stats;
+}
+
+void ReverseVideoSink::LogDiagnostics() {
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed =
+        std::chrono::duration<double>(now - m_LastDiagLog).count();
+    if (elapsed < 1.0) return;
+    const uint64_t decoded = m_Receiver.DecodedFrames();
+    const uint64_t presented = m_Renderer.PresentedFrames();
+    const uint64_t dropped = m_Dropped.load();
+    size_t queued = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        queued = m_Queue.size();
+    }
+    const uint64_t decoderErrors = m_Receiver.DecoderErrors();
+    const int decodedRate = int((decoded - m_LastDiagDecoded) / elapsed + 0.5);
+    const int presentedRate = int((presented - m_LastDiagPresented) / elapsed + 0.5);
+    const int droppedRate = int((dropped - m_LastDiagDropped) / elapsed + 0.5);
+    std::cout << "[reverse] decoded=" << decodedRate
+              << " presented=" << presentedRate
+              << " dropped=" << droppedRate
+              << " queue=" << queued
+              << " decoderErrors=" << decoderErrors << std::endl;
+    m_LastDiagLog = now;
+    m_LastDiagDecoded = decoded;
+    m_LastDiagPresented = presented;
+    m_LastDiagDropped = dropped;
 }
 
 void ReverseVideoSink::WorkerLoop() {
@@ -169,6 +212,11 @@ void ReverseVideoSink::WorkerLoop() {
         CoUninitialize();
         return;
     }
+
+    m_LastDiagLog = std::chrono::steady_clock::now();
+    m_LastDiagDecoded = m_Receiver.DecodedFrames();
+    m_LastDiagPresented = m_Renderer.PresentedFrames();
+    m_LastDiagDropped = m_Dropped.load();
 
         bool displayedConnected = false;
     while (true) {
@@ -280,6 +328,7 @@ void ReverseVideoSink::WorkerLoop() {
             m_Receiver.Pump();
         }
         m_Renderer.PumpMessages();
+        LogDiagnostics();
     }
 
     m_Receiver.Cleanup();

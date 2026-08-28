@@ -13,6 +13,53 @@ template <typename T> void ReleaseCom(T*& value) {
     if (value) { value->Release(); value = nullptr; }
 }
 
+// Current shift/ctrl/alt modifier state, packed into the agent's compact meta
+// flags (bit0 shift, bit1 ctrl, bit2 alt).
+uint8_t CurrentModState() {
+    uint8_t meta = 0;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   meta |= 0x01;
+    if (GetKeyState(VK_CONTROL) & 0x8000) meta |= 0x02;
+    if (GetKeyState(VK_MENU) & 0x8000)    meta |= 0x04;
+    return meta;
+}
+
+// Map a Windows virtual-key code to its Android keyCode. Letters A-Z map to
+// KEYCODE_A..Z (29..54) and digits 0-9 to KEYCODE_0..9 (7..16); the editing and
+// navigation keys are mapped too. Returns -1 for keys we do not forward as
+// keycodes (they travel as TYPE_TEXT via WM_CHAR, or are simply ignored).
+int MapVkToAndroid(WPARAM vk) {
+    if (vk >= 'A' && vk <= 'Z') return 29 + (int(vk) - 'A');
+    if (vk >= '0' && vk <= '9') return 7 + (int(vk) - '0');
+    switch (vk) {
+    case VK_SPACE:   return 62;   // KEYCODE_SPACE
+    case VK_RETURN:  return 66;   // KEYCODE_ENTER
+    case VK_BACK:    return 67;   // KEYCODE_DEL (Backspace)
+    case VK_TAB:     return 61;   // KEYCODE_TAB
+    case VK_ESCAPE:  return 111;  // KEYCODE_ESCAPE
+    case VK_LEFT:    return 21;   // KEYCODE_DPAD_LEFT
+    case VK_UP:      return 19;   // KEYCODE_DPAD_UP
+    case VK_RIGHT:   return 22;   // KEYCODE_DPAD_RIGHT
+    case VK_DOWN:    return 20;   // KEYCODE_DPAD_DOWN
+    case VK_DELETE:  return 112;  // KEYCODE_FORWARD_DEL
+    case VK_HOME:    return 122;  // KEYCODE_MOVE_HOME
+    case VK_END:     return 123;  // KEYCODE_MOVE_END
+    default:         return -1;
+    }
+}
+
+// Keys that are ALWAYS sent as keycodes and never via the WM_CHAR text path:
+// the non-printable editing/navigation keys.
+bool IsAlwaysKeycode(WPARAM vk) {
+    switch (vk) {
+    case VK_RETURN: case VK_BACK: case VK_TAB: case VK_ESCAPE:
+    case VK_LEFT: case VK_UP: case VK_RIGHT: case VK_DOWN:
+    case VK_DELETE: case VK_HOME: case VK_END:
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace
 
 ReverseRenderer::~ReverseRenderer() {
@@ -48,6 +95,43 @@ LRESULT ReverseRenderer::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
         EmitPointer(2, int((short)LOWORD(lParam)), int((short)HIWORD(lParam)));
         ReleaseCapture();
         return 0;
+    case WM_KEYDOWN: {
+        // Routing choice (documented in the task report):
+        //  - Non-printable keys (Enter, Backspace, Tab, Esc, arrows, Del, Home,
+        //    End) are ALWAYS sent as keyCodes via m_OnKey (TYPE_KEY).
+        //  - Letters/digits are sent as keyCodes ONLY when Ctrl or Alt is held,
+        //    so combos like Ctrl+C / Ctrl+V work. Plain letters/digits fall through
+        //    to WM_CHAR and are typed as text (TYPE_TEXT), avoiding double input.
+        //  - Space with no modifier is typed as text (covers the common case);
+        //    with a Ctrl/Alt modifier it becomes a keyCode (TYPE_KEY) too.
+        const uint8_t meta = CurrentModState();
+        const int kc = MapVkToAndroid(wParam);
+        const bool combo = (meta & 0x02) != 0 || (meta & 0x04) != 0;
+        if (kc >= 0 && (IsAlwaysKeycode(wParam) || combo)) {
+            if (m_OnKey) m_OnKey(static_cast<uint16_t>(kc), 0, meta);
+        }
+        return 0;
+    }
+    case WM_KEYUP: {
+        const uint8_t meta = CurrentModState();
+        const int kc = MapVkToAndroid(wParam);
+        const bool combo = (meta & 0x02) != 0 || (meta & 0x04) != 0;
+        if (kc >= 0 && (IsAlwaysKeycode(wParam) || combo)) {
+            if (m_OnKey) m_OnKey(static_cast<uint16_t>(kc), 1, meta);
+        }
+        return 0;
+    }
+    case WM_CHAR: {
+        // Printable text path. Skip control characters (< 0x20 and 0x7F): they are
+        // produced by the keyCode-path keys above (Enter->\r, Backspace->\b, Tab->
+        // \t) and by Ctrl+letter combos (already sent as keyCodes), so dropping
+        // them avoids double input. Everything else - letters, digits, space,
+        // punctuation and Unicode - is typed as a TYPE_TEXT run.
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch < 0x20 || ch == 0x7F) return 0;
+        if (m_OnText) m_OnText(std::wstring(1, ch));
+        return 0;
+    }
     case WM_MOVE:
     case WM_CHECK_MONITOR:
         MoveOffForbiddenMonitor();
@@ -291,7 +375,12 @@ bool ReverseRenderer::PresentNv12(
     hr = m_VideoContext->VideoProcessorBlt(m_VideoProcessor, outputView, 0, 1, &stream);
     outputView->Release();
     inputView->Release();
-    if (FAILED(hr) || FAILED(m_SwapChain->Present(1, 0))) return false;
+    // Present without waiting for vsync. SyncInterval=0 lets the worker thread
+    // decode and present at the source rate instead of blocking ~one refresh
+    // per frame behind the monitor. Tearing is irrelevant for a mirror, and the
+    // swapchain (DISCARD, no ALLOW_TEARING) still accepts Present(0,...) - it
+    // just does not tear-optimize, which is fine here.
+    if (FAILED(hr) || FAILED(m_SwapChain->Present(0, 0))) return false;
 
     m_Disconnected = false;
     if (!m_Visible) {
@@ -400,6 +489,15 @@ void ReverseRenderer::PumpMessages() {
 void ReverseRenderer::SetPointerSink(
         std::function<void(uint8_t type, float nx, float ny, float pressure, bool stylus)> fn) {
     m_OnPointer = std::move(fn);
+}
+
+void ReverseRenderer::SetKeySink(
+        std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn) {
+    m_OnKey = std::move(fn);
+}
+
+void ReverseRenderer::SetTextSink(std::function<void(const std::wstring&)> fn) {
+    m_OnText = std::move(fn);
 }
 
 void ReverseRenderer::EmitPointer(uint8_t type, int x, int y) {

@@ -443,6 +443,18 @@ int main(int argc, char* argv[]) {
         if (liveControlStarted && liveControl.IsConnected())
             liveControl.SendPointer(type, nx, ny, pressure, stylus);
     });
+    // K2 keyboard: key + text routes share the live control channel's lifecycle
+    // with the pointer sink (only while the mirror session is connected).
+    reverseSink.SetKeySink([&liveControl, &liveControlStarted](
+            uint16_t keyCode, uint8_t action, uint8_t meta) {
+        if (liveControlStarted && liveControl.IsConnected())
+            liveControl.SendKey(keyCode, action, meta);
+    });
+    reverseSink.SetTextSink([&liveControl, &liveControlStarted](
+            const std::wstring& text) {
+        if (liveControlStarted && liveControl.IsConnected())
+            liveControl.SendText(text);
+    });
     ConnectionManager::Config config;
     config.wifiPort = wifiPort;
     if (capturePipeline) {
@@ -673,7 +685,27 @@ int main(int argc, char* argv[]) {
     auto captureRetryAt = std::chrono::steady_clock::now();  // hot-plug re-acquire pacing
     bool reverseSessionWasConnected = false;
 
+    auto revStatWindowStart = std::chrono::steady_clock::now();
     while (g_Running) {
+        // Reverse-mirror stats run on their OWN 1s clock at the top of the loop,
+        // not inside the forward stats window - that window lives in the forward
+        // capture branch, which is skipped while forward video is paused for
+        // Tablet->PC mirroring, so the reverse fps was being divided by a stale,
+        // multi-second interval and read as ~2 fps while the stream was really 60.
+        {
+            const auto revNow = std::chrono::steady_clock::now();
+            const double revSecs = std::chrono::duration<double>(revNow - revStatWindowStart).count();
+            if (revSecs >= 1.0) {
+                const ReverseSinkStats revStats = reverseSink.Stats();
+                const double revFps = (revStats.presented - lastRevPresented) / revSecs;
+                const double revMbits = ((revStats.receivedBytes - lastRevReceived) * 8.0 / revSecs) / 1e6;
+                Status().revFps.store(revFps > 0 ? revFps : 0.0);
+                Status().revMbits.store(revMbits > 0 ? revMbits : 0.0);
+                lastRevPresented = revStats.presented;
+                lastRevReceived = revStats.receivedBytes;
+                revStatWindowStart = revNow;
+            }
+        }
         const bool reverseConnected = connectionMgr.HasReverseSession();
         if (reverseConnected != reverseSessionWasConnected) {
             reverseSink.SetSessionConnected(
@@ -1082,14 +1114,6 @@ int main(int argc, char* argv[]) {
                 Status().mbits.store((statBytes * 8.0 / secs) / 1e6);
                 Status().encodeMs.store((statEncodeUs / encodedN) / 1000.0);
 
-                // Reverse-mirror (tablet -> PC) live stats from the sink deltas.
-                const ReverseSinkStats revStats = reverseSink.Stats();
-                const double revFps = (revStats.presented - lastRevPresented) / secs;
-                const double revMbits = ((revStats.receivedBytes - lastRevReceived) * 8.0 / secs) / 1e6;
-                Status().revFps.store(revFps > 0 ? revFps : 0.0);
-                Status().revMbits.store(revMbits > 0 ? revMbits : 0.0);
-                lastRevPresented = revStats.presented;
-                lastRevReceived = revStats.receivedBytes;
                 std::cout << "[video] " << statFrames / secs << " fps, "
                           << (statBytes * 8.0 / secs) / 1e6 << " Mbit/s"
                           << " | capture " << statCaptureAcquires / secs << "/s"

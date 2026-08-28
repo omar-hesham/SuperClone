@@ -47,6 +47,13 @@ public:
     // gate it later without touching the renderer. Default enabled.
     void SetPointerSink(std::function<void(uint8_t type, float nx, float ny,
                                             float pressure, bool stylus)> fn);
+
+    // K2 keyboard: wires the tablet-window key/text capture as control sources,
+    // gated by the same m_ControlEnabled flag as the pointer sink. Non-character
+    // keys and Ctrl/Alt combos go as keyCodes; printable text goes as TYPE_TEXT.
+    void SetKeySink(std::function<void(uint16_t keyCode, uint8_t action, uint8_t meta)> fn);
+    void SetTextSink(std::function<void(const std::wstring&)> fn);
+
     void SetControlEnabled(bool on) { m_ControlEnabled = on; }
 
 private:
@@ -57,6 +64,7 @@ private:
     };
     void WorkerLoop();
     void RequestIdr();
+    void LogDiagnostics();
     static bool IsResumeBoundary(uint8_t flags) {
         return (flags & (FLAG_VIDEO_CONFIG | FLAG_VIDEO_KEYFRAME)) != 0;
     }
@@ -82,6 +90,10 @@ private:
     std::atomic<uint64_t> m_ReceivedBytes{ 0 };
     uint32_t m_LastFedSequence = 0;
     uint64_t m_LastDecoderErrors = 0;
+    std::chrono::steady_clock::time_point m_LastDiagLog{};
+    uint64_t m_LastDiagDecoded = 0;
+    uint64_t m_LastDiagPresented = 0;
+    uint64_t m_LastDiagDropped = 0;
     std::function<void()> m_RequestIdr;
     std::chrono::steady_clock::time_point m_LastIdrRequest{};
     bool m_ControlEnabled = true;

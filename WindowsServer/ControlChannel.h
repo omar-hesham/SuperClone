@@ -45,6 +45,16 @@ public:
     // rotation poller; safe to call any time after Start().
     bool SendSetDisplay(int w, int h);
 
+    // K2 keyboard: send a single key event (type 6). androidKeyCode is an Android
+    // keyCode (e.g. 66 ENTER); action 0 = down, 1 = up; meta bits: 0x1 shift,
+    // 0x2 ctrl, 0x4 alt.
+    bool SendKey(uint16_t androidKeyCode, uint8_t action, uint8_t meta);
+
+    // K2 keyboard: send a Unicode text run (type 7). The utf16 string is converted
+    // to UTF-8 and prefixed with a 2-byte length; the agent types it via the
+    // virtual keyboard keymap (ASCII/Latin works; Arabic is deferred to clipboard).
+    bool SendText(const std::wstring& utf16);
+
     bool IsConnected() const { return m_Connected.load(); }
 
 private:
@@ -58,6 +68,10 @@ private:
     bool DiscoverSerial();
     void RotationPoller();
     void AgentLogDrainer();
+
+    // Send an exact buffer over the socket under the send mutex; returns false
+    // (and marks the channel disconnected) on a failed/short write.
+    bool SendAll(const uint8_t* data, size_t len);
 
     static std::wstring Utf8ToWide(const std::string& s);
     static std::string WideToUtf8(const std::wstring& s);
