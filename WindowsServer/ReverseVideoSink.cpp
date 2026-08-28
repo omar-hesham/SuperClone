@@ -82,9 +82,20 @@ void ReverseVideoSink::Enqueue(
 }
 
 void ReverseVideoSink::OnControl(uint8_t reason, const std::string& detail) {
-    const std::string message = detail.empty()
-        ? "Tablet ended reverse capture (reason " + std::to_string(reason) + ")"
-        : detail;
+    // The tablet names its reason; the window used to show the raw number, so
+    // "reason 1" was the whole explanation for a revoked permission. The
+    // constants existed for this and nothing was reading them.
+    const char* named = nullptr;
+    switch (reason) {
+    case REV_STOP_PROJECTION_REVOKED: named = "Screen sharing permission was withdrawn"; break;
+    case REV_STOP_USER:               named = "Mirror stopped on the tablet"; break;
+    case REV_STOP_ACTIVITY:           named = "The tablet app closed"; break;
+    case REV_STOP_CAPTURE_ERROR:      named = "The tablet could not keep capturing"; break;
+    default: break;
+    }
+    const std::string message = !detail.empty() ? detail
+        : named ? std::string(named)
+                : "Tablet ended reverse capture (reason " + std::to_string(reason) + ")";
     SetSessionConnected(false, message);
 }
 

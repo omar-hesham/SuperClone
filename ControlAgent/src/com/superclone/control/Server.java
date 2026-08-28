@@ -4,7 +4,6 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.SystemClock;
 import android.view.InputDevice;
-import android.view.InputEvent;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -59,8 +58,6 @@ public final class Server {
     //   keyboard, so ASCII/Latin letters, digits and symbols work. Characters the
     //   keymap cannot produce (e.g. Arabic) are skipped - full Unicode/Arabic
     //   requires the tablet app's ClipboardManager paste path (follow-up).
-    private static final int CMD_LEN = 9;
-
     private static final byte TYPE_DOWN = 0;
     private static final byte TYPE_MOVE = 1;
     private static final byte TYPE_UP = 2;

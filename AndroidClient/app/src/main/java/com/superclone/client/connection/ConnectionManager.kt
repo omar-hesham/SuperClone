@@ -49,10 +49,6 @@ class ConnectionManager(
         thread = null
     }
 
-    fun sendInput(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float) {
-        session?.takeIf { it.isAlive }?.sendInput(action, pointerId, x, y, pressure)
-    }
-
     fun sendInputBatch(samples: List<InputSample>) {
         session?.takeIf { it.isAlive }?.sendInputBatch(samples)
     }

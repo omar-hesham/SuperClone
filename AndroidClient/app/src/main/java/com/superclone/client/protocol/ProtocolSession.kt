@@ -104,15 +104,6 @@ class ProtocolSession(
         Thread({ watchdogLoop() }, "scln-watchdog").apply { isDaemon = true }.start()
     }
 
-    /** Coordinates are normalized 0..1 relative to the client surface. */
-    fun sendInput(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float) {
-        val sample = InputSample(action, pointerId, x, y, pressure)
-        val payload = ByteArray(Protocol.INPUT_SIZE)
-        writeInputSample(payload, 0, sample)
-        enqueueInput(buildFrame(Protocol.MSG_INPUT_EVENT, 0, 0, payload), isCritical(action))
-        recordInputMessage(1)
-    }
-
     /** Sends every historical/current sample from one MotionEvent in one write. */
     fun sendInputBatch(samples: List<InputSample>) {
         if (samples.isEmpty()) return
@@ -387,10 +378,6 @@ class ProtocolSession(
         return frame
     }
 
-    private fun writeFrame(type: Int, flags: Int, seq: Int, payload: ByteArray) {
-        output.write(buildFrame(type, flags, seq, payload))
-    }
-
     private fun writeInt(buf: ByteArray, at: Int, v: Int) {
         buf[at] = (v ushr 24).toByte(); buf[at + 1] = (v ushr 16).toByte()
         buf[at + 2] = (v ushr 8).toByte(); buf[at + 3] = v.toByte()
@@ -399,7 +386,4 @@ class ProtocolSession(
     private fun writeShort(buf: ByteArray, at: Int, v: Int) {
         buf[at] = (v ushr 8).toByte(); buf[at + 1] = v.toByte()
     }
-
-    private fun readShort(buf: ByteArray, at: Int): Int =
-        ((buf[at].toInt() and 0xFF) shl 8) or (buf[at + 1].toInt() and 0xFF)
 }

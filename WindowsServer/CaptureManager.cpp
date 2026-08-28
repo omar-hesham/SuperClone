@@ -259,42 +259,6 @@ bool CaptureManager::OutputLost() const {
     return m_ModeChanged || !OutputExists(m_DeviceName.c_str());
 }
 
-std::vector<std::string> CaptureManager::DescribeOutputs() {
-    std::vector<std::string> out;
-    IDXGIFactory1* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return out;
-
-    std::vector<std::wstring> seenNames;
-    IDXGIAdapter1* adapter = nullptr;
-    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
-        DXGI_ADAPTER_DESC1 ad{};
-        const bool virtualAdapter = SUCCEEDED(adapter->GetDesc1(&ad)) &&
-                                    AdapterIsVirtual(ad.Description);
-        IDXGIOutput* output = nullptr;
-        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
-            DXGI_OUTPUT_DESC desc{};
-            output->GetDesc(&desc);
-            output->Release();
-            if (!desc.AttachedToDesktop) continue;
-            if (std::find(seenNames.begin(), seenNames.end(), desc.DeviceName) != seenNames.end()) continue;
-            seenNames.emplace_back(desc.DeviceName);
-
-            const RECT& r = desc.DesktopCoordinates;
-            char name[64]{};
-            WideCharToMultiByte(CP_UTF8, 0, desc.DeviceName, -1, name, sizeof(name) - 1, nullptr, nullptr);
-            const bool isVirtual = virtualAdapter || OutputIsVirtualMonitor(desc.DeviceName);
-            char line[192]{};
-            sprintf_s(line, "%s  %ldx%ld%s", name,
-                      long(r.right - r.left), long(r.bottom - r.top),
-                      isVirtual ? "  (virtual)" : "");
-            out.emplace_back(line);
-        }
-        adapter->Release();
-    }
-    factory->Release();
-    return out;
-}
-
 void CaptureManager::ListOutputs() {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) return;

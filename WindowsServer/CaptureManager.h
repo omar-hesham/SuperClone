@@ -40,9 +40,6 @@ public:
     // Returns the global display index of physical screen ordinal (0 = Screen
     // 1), using the exact ListOutputs enumeration and skipping virtual outputs.
     static int FindPhysicalDisplayIndex(UINT physicalOrdinal);
-    // Same enumeration and the same indices ListOutputs prints, as strings the
-    // settings UI can put in a dropdown. One source of truth for what index N is.
-    static std::vector<std::string> DescribeOutputs();
 
     // Returns the manager-owned BGRA copy of the newest desktop frame, or
     // nullptr when no new frame arrived within the wait window. The texture
