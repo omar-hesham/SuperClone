@@ -48,6 +48,7 @@ bool ControlChannel::DiscoverSerial() {
     if (!r.launched || r.timedOut) return false;
     std::istringstream lines(r.output);
     std::string line;
+    int ready = 0;
     while (std::getline(lines, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty() || line.find("List of devices") != std::string::npos) continue;
@@ -57,12 +58,23 @@ bool ControlChannel::DiscoverSerial() {
         std::string serial = line.substr(0, tab);
         std::string state = line.substr(tab + 1);
         if (state == "device") {
-            m_Serial = serial;
-            std::cout << "[control] auto-selected device " << serial << std::endl;
-            return true;
+            if (m_Serial.empty()) m_Serial = serial;
+            ++ready;
         }
     }
-    return false;
+    if (ready == 0) return false;
+    // Only reached when the caller had no serial to give us, so this picks the
+    // first ready device. With more than one attached that is a coin toss, and
+    // control landing on the wrong tablet is confusing enough to be worth
+    // saying out loud rather than discovering by watching the wrong screen.
+    if (ready > 1) {
+        std::cerr << "[control] " << ready << " devices are ready - using "
+                  << m_Serial << ". Pass a serial to choose deliberately."
+                  << std::endl;
+    } else {
+        std::cout << "[control] auto-selected device " << m_Serial << std::endl;
+    }
+    return true;
 }
 
 bool ControlChannel::PushDex() {
