@@ -72,6 +72,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var negotiatedWidth = 2456  // MatePad 11.5 native panel
     private var negotiatedHeight = 1600
     @Volatile private var activityResumed = false
+    // True while the tablet is intentionally backgrounded for Tablet->PC
+    // mirroring. The forward session must survive this backgrounding, so
+    // surfaceDestroyed() skips its teardown when this is set.
+    @Volatile private var mirrorActive = false
     private var syntheticCount = 0L
     // Manager teardown blocks up to join(1500) - never on the UI thread (ANR).
     private val teardownExecutor = Executors.newSingleThreadExecutor { r ->
@@ -80,9 +84,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private val reverseServiceListener = object : ReverseCaptureService.Listener {
         override fun onCaptureState(active: Boolean, detail: String) {
+            // Track mirror state first: surfaceDestroyed() consults this to
+            // decide whether the forward session may be torn down while the
+            // activity is intentionally backgrounded for mirroring.
+            mirrorActive = active
             if (!active && detail != "Mirror off") {
                 prefs.edit().putBoolean("mirror_to_pc", false).apply()
             }
+            // Keep the PC dashboard radio in sync: report true capture state.
+            // This MUST run BEFORE any backgrounding - once moveTaskToBack fires
+            // surfaceDestroyed() may run and (previously) null the connection,
+            // so a late status send would be lost and the PC would stay at
+            // mirrorState 0 ("Waiting for the tablet").
+            connectionManager?.sendMirrorStatus(if (active) 1 else 0)
             // "Tablet -> PC" is a pure mirror mode: while the tablet is capturing
             // its own screen we must get the SuperClone activity out of the way so
             // MediaProjection mirrors the real tablet UI (launcher/apps), not the
@@ -94,8 +108,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (active) moveTaskToBack(true)
                 else bringActivityToForeground()
             }
-            // Keep the PC dashboard radio in sync: report true capture state.
-            connectionManager?.sendMirrorStatus(if (active) 1 else 0)
             updateMirrorUi(active, detail)
         }
     }
@@ -287,6 +299,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun surfaceCreated(holder: SurfaceHolder) {
         voteForHighRefreshRate(holder)
         surfaceActive = true
+        // If the connection survived a mirror-induced backgrounding
+        // (mirrorActive kept surfaceDestroyed() from tearing it down), reuse
+        // it - do NOT spin up a second session. A fresh decoder is created
+        // lazily in onVideoFrame against this new surface, and mirrorActive is
+        // cleared by the onCaptureState(false) that brought us back to front.
+        if (connectionManager != null) return
         val manager = ConnectionManager(
             transportsProvider = {
                 val transports = mutableListOf<Transport>(UsbAdbTransport())
@@ -390,6 +408,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceActive = false
+        if (mirrorActive) {
+            // Intentionally backgrounded for Tablet->PC mirroring: keep the
+            // forward session alive (heartbeat, MSG_MIRROR_STATUS, control,
+            // pen input). The PC pauses forward video during mirror mode, so
+            // there is nothing to render - just stop the decoder and let the
+            // surface go. surfaceCreated() re-initializes the decoder with a
+            // fresh surface when we come back to the front, without re-creating
+            // the connection.
+            stopDecoder()
+            return
+        }
         val manager = connectionManager
         connectionManager = null
         teardownExecutor.execute { manager?.stop() }
