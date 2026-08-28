@@ -338,9 +338,20 @@ bool ControlChannel::ConnectLocal(int localPort) {
             rcvTimeout = 0;
             setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO,
                        reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+
+            // Bound every send. adb multiplexes control over the same USB pipe as
+            // the video, so a stalled bridge used to park the caller inside send()
+            // indefinitely. The sender thread absorbs that now, but an unbounded
+            // send would still wedge the queue behind one dead write.
+            DWORD sndTimeout = 2000;
+            setsockopt(m_Socket, SOL_SOCKET, SO_SNDTIMEO,
+                       reinterpret_cast<const char*>(&sndTimeout), sizeof(sndTimeout));
+
             std::cout << "[control] connected to 127.0.0.1:" << localPort
                       << " (handshake 0xAA ok)" << std::endl;
             m_Connected = true;
+            m_SenderRunning = true;
+            m_SenderThread = std::thread(&ControlChannel::SenderLoop, this);
             return true;
         }
 
@@ -400,6 +411,18 @@ void ControlChannel::Stop() {
         m_RotationThread.join();
         std::cout << "[control] rotation poller stopped" << std::endl;
     }
+    // Wake the sender before the socket closes under it, so it exits through the
+    // running flag rather than through a write error.
+    if (m_SenderRunning.exchange(false)) {
+        m_QueueWake.notify_all();
+        if (m_SenderThread.joinable()) m_SenderThread.join();
+        const SendStats s = Stats();
+        std::cout << "[control] sender stopped queued=" << s.queued
+                  << " sent=" << s.sent << " coalesced=" << s.coalesced
+                  << " dropped=" << s.dropped << std::endl;
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        m_Queue.clear();
+    }
     if (m_Socket != INVALID_SOCKET) {
         closesocket(m_Socket);
         m_Socket = INVALID_SOCKET;
@@ -445,7 +468,7 @@ bool ControlChannel::SendPointer(uint8_t type, float nx, float ny, float pressur
     buf[7] = stylus ? 0x01 : 0x00;
     buf[8] = 0x00;
 
-    return SendAll(buf, sizeof(buf));
+    return Enqueue(buf, sizeof(buf), type);
 }
 
 bool ControlChannel::SendSetDisplay(int w, int h) {
@@ -463,7 +486,89 @@ bool ControlChannel::SendSetDisplay(int w, int h) {
     buf[7] = 0x00;
     buf[8] = 0x00;
 
-    return SendAll(buf, sizeof(buf));
+    return Enqueue(buf, sizeof(buf), 5);
+}
+
+// Pointer motion is the only thing that arrives faster than the agent can
+// consume it, and only its newest value carries meaning. Everything else is an
+// event whose order and existence matter.
+static bool IsCoalescible(uint8_t type) {
+    return type == 1 /* MOVE */ || type == 3 /* HOVER */;
+}
+
+bool ControlChannel::Enqueue(const uint8_t* data, size_t len, uint8_t type) {
+    if (!m_Connected.load() || !m_SenderRunning.load()) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+
+        // A newer position supersedes an unsent one. This keeps the queue at a
+        // couple of entries during a fast drag instead of building a backlog
+        // that would make the cursor lag behind the mouse by whole seconds.
+        if (IsCoalescible(type) && !m_Queue.empty() && m_Queue.back().type == type) {
+            m_Queue.back().bytes.assign(data, data + len);
+            m_Coalesced.fetch_add(1);
+            return true;
+        }
+
+        if (m_Queue.size() >= MAX_QUEUED_COMMANDS) {
+            // The socket is stalled. Shed the oldest motion rather than an event:
+            // losing an intermediate position is invisible, losing an UP is not.
+            auto victim = std::find_if(m_Queue.begin(), m_Queue.end(),
+                                       [](const OutCommand& c) { return IsCoalescible(c.type); });
+            if (victim != m_Queue.end()) {
+                m_Queue.erase(victim);
+            } else if (IsCoalescible(type)) {
+                m_DroppedCommands.fetch_add(1);
+                return false;
+            } else {
+                // Nothing sheddable and this is an event: let the queue grow
+                // rather than corrupt gesture state. If we are here the channel
+                // is already in trouble and the send timeout will surface it.
+                m_DroppedCommands.fetch_add(1);
+            }
+        }
+
+        m_Queue.push_back(OutCommand{ type, std::vector<uint8_t>(data, data + len) });
+        m_Queued.fetch_add(1);
+    }
+    m_QueueWake.notify_one();
+    return true;
+}
+
+void ControlChannel::SenderLoop() {
+    while (m_SenderRunning.load()) {
+        OutCommand cmd;
+        {
+            std::unique_lock<std::mutex> lock(m_QueueMutex);
+            m_QueueWake.wait(lock, [this] {
+                return !m_Queue.empty() || !m_SenderRunning.load();
+            });
+            if (!m_SenderRunning.load()) break;
+            cmd = std::move(m_Queue.front());
+            m_Queue.pop_front();
+        }
+        if (SendAll(cmd.bytes.data(), cmd.bytes.size())) {
+            m_Sent.fetch_add(1);
+        } else {
+            // SendAll already marked the channel down and logged the reason.
+            // Discard the backlog: it is addressed to a socket that is gone.
+            std::lock_guard<std::mutex> lock(m_QueueMutex);
+            m_Queue.clear();
+        }
+    }
+}
+
+ControlChannel::SendStats ControlChannel::Stats() const {
+    SendStats s;
+    s.queued = m_Queued.load();
+    s.sent = m_Sent.load();
+    s.coalesced = m_Coalesced.load();
+    s.dropped = m_DroppedCommands.load();
+    {
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        s.depth = m_Queue.size();
+    }
+    return s;
 }
 
 bool ControlChannel::SendAll(const uint8_t* data, size_t len) {
@@ -497,7 +602,7 @@ bool ControlChannel::SendKey(uint16_t androidKeyCode, uint8_t action, uint8_t me
     buf[6] = 0x00;
     buf[7] = 0x00;
     buf[8] = 0x00;
-    return SendAll(buf, sizeof(buf));
+    return Enqueue(buf, sizeof(buf), 6);
 }
 
 bool ControlChannel::SendText(const std::wstring& utf16) {
@@ -512,7 +617,7 @@ bool ControlChannel::SendText(const std::wstring& utf16) {
     buf.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
     buf.push_back(static_cast<uint8_t>(len & 0xFF));
     for (unsigned char c : utf8) buf.push_back(c);
-    return SendAll(buf.data(), buf.size());
+    return Enqueue(buf.data(), buf.size(), 7);
 }
 
 void ControlChannel::RotationPoller() {

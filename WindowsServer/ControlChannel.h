@@ -1,9 +1,12 @@
 #pragma once
 #include <string>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <thread>
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -57,6 +60,15 @@ public:
 
     bool IsConnected() const { return m_Connected.load(); }
 
+    struct SendStats {
+        uint64_t queued = 0;
+        uint64_t sent = 0;
+        uint64_t coalesced = 0;   // moves replaced by a newer move
+        uint64_t dropped = 0;     // shed because the queue was full
+        size_t   depth = 0;       // instantaneous
+    };
+    SendStats Stats() const;
+
 private:
     bool PushDex();
     bool QueryDisplaySize(int& w, int& h);
@@ -70,8 +82,16 @@ private:
     void AgentLogDrainer();
 
     // Send an exact buffer over the socket under the send mutex; returns false
-    // (and marks the channel disconnected) on a failed/short write.
+    // (and marks the channel disconnected) on a failed/short write. Blocking:
+    // only ever called from m_SenderThread, never from a caller's thread.
     bool SendAll(const uint8_t* data, size_t len);
+
+    // Hand a built command to the sender thread. Returns immediately - this is
+    // what every public Send* entry point calls, because those are invoked from
+    // the reverse video worker (the window message pump lives there) and a
+    // blocking send() on a stalled adb socket would freeze decode and present.
+    bool Enqueue(const uint8_t* data, size_t len, uint8_t type);
+    void SenderLoop();
 
     static std::wstring Utf8ToWide(const std::string& s);
     static std::string WideToUtf8(const std::wstring& s);
@@ -90,6 +110,26 @@ private:
     int m_Socket = -1;
 #endif
     mutable std::mutex m_SendMutex;
+
+    // Outbound queue, drained by m_SenderThread. Pointer MOVE/HOVER coalesce at
+    // the tail: a mouse produces far more motion than the agent can inject, and
+    // only the newest position matters. DOWN/UP/CANCEL/keys/text never coalesce
+    // and are never shed - dropping one of those desynchronizes gesture state on
+    // the device (a DOWN with no UP leaves the tablet holding a touch).
+    struct OutCommand {
+        uint8_t type = 0;
+        std::vector<uint8_t> bytes;
+    };
+    static constexpr size_t MAX_QUEUED_COMMANDS = 512;
+    mutable std::mutex m_QueueMutex;
+    std::condition_variable m_QueueWake;
+    std::deque<OutCommand> m_Queue;
+    std::thread m_SenderThread;
+    std::atomic<bool> m_SenderRunning{ false };
+    std::atomic<uint64_t> m_Queued{ 0 };
+    std::atomic<uint64_t> m_Sent{ 0 };
+    std::atomic<uint64_t> m_Coalesced{ 0 };
+    std::atomic<uint64_t> m_DroppedCommands{ 0 };
 
     // Detached agent child (the local `adb shell` client that hosts it).
     void* m_AgentProcess = nullptr;   // HANDLE on Windows
