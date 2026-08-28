@@ -46,43 +46,62 @@ constexpr uint8_t FLAG_VIDEO_CONFIG    = 0x01; // payload starts with SPS/PPS an
 constexpr uint8_t FLAG_VIDEO_KEYFRAME  = 0x02; // payload starts with an IDR
 constexpr uint8_t FLAG_VIDEO_SYNTHETIC = 0x80; // transport-test payload, client must not decode
 
-// ---- Mirror request/status (MSG_MIRROR_REQUEST / MSG_MIRROR_STATUS) --------
+// ---- Mirror request/status ------------------------------------------------
 //
-// The one-byte form (payload[0] = 1 start / 0 stop) is still accepted so an
-// older tablet keeps working; the longer form carries what to capture and how.
-//
-// MSG_MIRROR_REQUEST payload:
-//   [0] action  - MIRROR_STOP / START / RECONFIGURE
-//   [1] source  - MIRROR_SRC_*
-//   [2] profile - MIRROR_PROFILE_*
-//
-// MSG_MIRROR_STATUS payload:
-//   [0]   state   - 1 capturing, 0 stopped
-//   [1]   source  - the source actually running
-//   [2]   profile - the profile actually running
-//   [3-4] width   - encoded width, big-endian
-//   [5-6] height  - encoded height, big-endian
-//   [7]   fps     - encoded frame rate
-//   [8]   rotation - quarter turns the PC must apply (0-3)
-//
-// The tablet reports what it *applied*, not what was asked of it. The encoder
-// falls back when a profile is unsupported, and a dashboard that echoed the
-// request instead of the result is how we ended up believing the mirror was
-// running at a resolution it had never used.
-constexpr uint8_t MIRROR_STOP        = 0;
-constexpr uint8_t MIRROR_START       = 1;
-constexpr uint8_t MIRROR_RECONFIGURE = 2;  // change source/profile while running
+// Both messages carry the WHOLE state rather than a delta. Re-sending an
+// unchanged state is a no-op, so a lost or duplicated message costs nothing
+// and there is no ordering problem to reason about.
+constexpr uint8_t MIRROR_MODE_FORWARD              = 0;
+constexpr uint8_t MIRROR_MODE_REVERSE_SCREEN       = 1;
+constexpr uint8_t MIRROR_MODE_REVERSE_FRONT_CAMERA = 2;
+constexpr uint8_t MIRROR_MODE_REVERSE_BACK_CAMERA  = 3;
 
-constexpr uint8_t MIRROR_SRC_SCREEN       = 0;
-constexpr uint8_t MIRROR_SRC_CAMERA_FRONT = 1;
-constexpr uint8_t MIRROR_SRC_CAMERA_BACK  = 2;
-
-// Named for what they are for, because the numbers mislead. This tablet has no
-// hardware AVC encoder - only software - so 1920x1080 at 60 is rejected by the
-// codec itself and the honest ceiling at full height is around 50.
 constexpr uint8_t MIRROR_PROFILE_SMOOTH = 0;  // 1280x800 @ 60 - the only true 60
 constexpr uint8_t MIRROR_PROFILE_SHARP  = 1;  // 1920x1080 @ 30 - steady, readable
-constexpr uint8_t MIRROR_PROFILE_MAX    = 2;  // 1920x1080 uncapped - measured, ~36-52
+constexpr uint8_t MIRROR_PROFILE_MAX    = 2;  // 1920x1080 uncapped - measured
+
+constexpr uint8_t MIRROR_RESULT_APPLIED     = 0;
+constexpr uint8_t MIRROR_RESULT_ROLLED_BACK = 1;
+constexpr uint8_t MIRROR_RESULT_STOPPED     = 2;
+constexpr uint8_t MIRROR_RESULT_IN_PROGRESS = 3;
+
+constexpr uint8_t MIRROR_REASON_NONE                = 0;
+constexpr uint8_t MIRROR_REASON_CAMERA_PERMISSION   = 1;
+constexpr uint8_t MIRROR_REASON_CAMERA_UNAVAILABLE  = 2;
+constexpr uint8_t MIRROR_REASON_PROFILE_UNSUPPORTED = 3;
+constexpr uint8_t MIRROR_REASON_ENCODER_FAILED      = 4;
+constexpr uint8_t MIRROR_REASON_CONSENT_DENIED      = 5;
+constexpr uint8_t MIRROR_REASON_ACTIVITY_UNAVAILABLE= 6;
+constexpr uint8_t MIRROR_REASON_TABLET_TIMEOUT      = 7;
+constexpr uint8_t MIRROR_REASON_THERMAL             = 8;
+
+constexpr uint8_t MIRROR_PROTOCOL_VERSION = 2;
+constexpr size_t  MIRROR_REQUEST_SIZE = 8;
+constexpr size_t  MIRROR_STATUS_SIZE  = 16;
+
+struct MirrorRequest {
+    uint32_t revision = 0;
+    uint8_t  mode = MIRROR_MODE_FORWARD;
+    uint8_t  profile = MIRROR_PROFILE_SMOOTH;
+};
+
+struct MirrorStatus {
+    uint32_t revision = 0;
+    uint8_t  mode = MIRROR_MODE_FORWARD;
+    uint8_t  profile = MIRROR_PROFILE_SMOOTH;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint8_t  fps = 0;
+    uint8_t  quarterTurns = 0;
+    uint8_t  result = MIRROR_RESULT_APPLIED;
+    uint8_t  reason = MIRROR_REASON_NONE;
+    bool     unsolicited = false;
+};
+
+size_t EncodeMirrorRequest(const MirrorRequest& in, uint8_t out[MIRROR_REQUEST_SIZE]);
+bool   DecodeMirrorRequest(const uint8_t* payload, size_t len, MirrorRequest& out);
+size_t EncodeMirrorStatus(const MirrorStatus& in, uint8_t out[MIRROR_STATUS_SIZE]);
+bool   DecodeMirrorStatus(const uint8_t* payload, size_t len, MirrorStatus& out);
 
 constexpr uint8_t REV_STOP_PROJECTION_REVOKED = 1;
 constexpr uint8_t REV_STOP_USER               = 2;
@@ -158,21 +177,10 @@ public:
     using ReverseVideoCallback = std::function<void(uint8_t flags, uint32_t seq,
                                                      const uint8_t* data, size_t len)>;
     using ReverseControlCallback = std::function<void(uint8_t reason, const std::string& detail)>;
-    // What the tablet says it is actually delivering. Reporting the request
-    // back to the user instead of this is how the dashboard came to claim a
-    // resolution the tablet had never encoded.
-    struct MirrorStatus {
-        uint8_t  state = 0;
-        uint8_t  source = MIRROR_SRC_SCREEN;
-        uint8_t  profile = MIRROR_PROFILE_SMOOTH;
-        uint16_t width = 0;
-        uint16_t height = 0;
-        uint8_t  fps = 0;
-        // Quarter turns the receiver must apply. A camera sensor is mounted at
-        // a fixed angle to the tablet and its frames go straight into the
-        // encoder, so there is nowhere on that side to correct it.
-        uint8_t  quarterTurns = 0;
-    };
+    // What the tablet says it is actually delivering (the namespace-scope
+    // MirrorStatus above). Reporting the request back to the user instead of
+    // this is how the dashboard came to claim a resolution the tablet had
+    // never encoded.
     using MirrorStatusCallback = std::function<void(const MirrorStatus&)>;
     using ClosedCallback = std::function<void(std::shared_ptr<ProtocolSession>, const std::string& reason)>;
 

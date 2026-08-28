@@ -41,6 +41,82 @@ static inline InputEvent LoadInputEvent(const uint8_t* p) {
     return ev;
 }
 
+size_t EncodeMirrorRequest(const MirrorRequest& in, uint8_t out[MIRROR_REQUEST_SIZE]) {
+    out[0] = uint8_t((in.revision >> 24) & 0xFF);
+    out[1] = uint8_t((in.revision >> 16) & 0xFF);
+    out[2] = uint8_t((in.revision >> 8) & 0xFF);
+    out[3] = uint8_t(in.revision & 0xFF);
+    out[4] = in.mode;
+    out[5] = in.profile;
+    out[6] = 0;
+    out[7] = 0;
+    return MIRROR_REQUEST_SIZE;
+}
+
+bool DecodeMirrorRequest(const uint8_t* payload, size_t len, MirrorRequest& out) {
+    if (!payload || len == 0) return false;
+    if (len < MIRROR_REQUEST_SIZE) {
+        // Version 1: a single byte, 1 meaning start and 0 meaning stop. There
+        // was no profile and no revision, so the caller gets the defaults.
+        out.revision = 0;
+        out.mode = payload[0] ? MIRROR_MODE_REVERSE_SCREEN : MIRROR_MODE_FORWARD;
+        out.profile = MIRROR_PROFILE_SMOOTH;
+        return true;
+    }
+    out.revision = (uint32_t(payload[0]) << 24) | (uint32_t(payload[1]) << 16)
+                 | (uint32_t(payload[2]) << 8)  |  uint32_t(payload[3]);
+    out.mode = payload[4] <= MIRROR_MODE_REVERSE_BACK_CAMERA ? payload[4] : MIRROR_MODE_FORWARD;
+    out.profile = payload[5] <= MIRROR_PROFILE_MAX ? payload[5] : MIRROR_PROFILE_SMOOTH;
+    return true;
+}
+
+size_t EncodeMirrorStatus(const MirrorStatus& in, uint8_t out[MIRROR_STATUS_SIZE]) {
+    out[0] = uint8_t((in.revision >> 24) & 0xFF);
+    out[1] = uint8_t((in.revision >> 16) & 0xFF);
+    out[2] = uint8_t((in.revision >> 8) & 0xFF);
+    out[3] = uint8_t(in.revision & 0xFF);
+    out[4] = in.mode;
+    out[5] = in.profile;
+    out[6] = uint8_t((in.width >> 8) & 0xFF);
+    out[7] = uint8_t(in.width & 0xFF);
+    out[8] = uint8_t((in.height >> 8) & 0xFF);
+    out[9] = uint8_t(in.height & 0xFF);
+    out[10] = in.fps;
+    out[11] = uint8_t(in.quarterTurns & 0x03);
+    out[12] = in.result;
+    out[13] = in.reason;
+    out[14] = in.unsolicited ? 0x01 : 0x00;
+    out[15] = 0;
+    return MIRROR_STATUS_SIZE;
+}
+
+bool DecodeMirrorStatus(const uint8_t* payload, size_t len, MirrorStatus& out) {
+    if (!payload || len == 0) return false;
+    if (len < MIRROR_STATUS_SIZE) {
+        // Version 1: one byte, 1 meaning capturing. It says nothing about what
+        // is being captured, so the honest reading is "the screen, details
+        // unknown" rather than inventing a geometry.
+        out.revision = 0;
+        out.mode = payload[0] ? MIRROR_MODE_REVERSE_SCREEN : MIRROR_MODE_FORWARD;
+        out.result = MIRROR_RESULT_APPLIED;
+        return true;
+    }
+    out.revision = (uint32_t(payload[0]) << 24) | (uint32_t(payload[1]) << 16)
+                 | (uint32_t(payload[2]) << 8)  |  uint32_t(payload[3]);
+    out.mode = payload[4] <= MIRROR_MODE_REVERSE_BACK_CAMERA ? payload[4] : MIRROR_MODE_FORWARD;
+    out.profile = payload[5] <= MIRROR_PROFILE_MAX ? payload[5] : MIRROR_PROFILE_SMOOTH;
+    out.width  = uint16_t((uint16_t(payload[6]) << 8) | payload[7]);
+    out.height = uint16_t((uint16_t(payload[8]) << 8) | payload[9]);
+    out.fps = payload[10];
+    // A byte outside 0-3 would rotate the picture into nonsense, so it is
+    // clamped rather than trusted.
+    out.quarterTurns = payload[11] & 0x03;
+    out.result = payload[12] <= MIRROR_RESULT_IN_PROGRESS ? payload[12] : MIRROR_RESULT_APPLIED;
+    out.reason = payload[13];
+    out.unsolicited = (payload[14] & 0x01) != 0;
+    return true;
+}
+
 bool SendAll(SOCKET s, const uint8_t* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -395,26 +471,16 @@ void ProtocolSession::ReaderLoop() {
                 closeReason = "mirror status on reverse session";
                 goto done;
             }
-            if (payload.empty()) {
-                closeReason = "malformed mirror status";
-                goto done;
-            }
-            if (m_OnMirrorStatus) {
-                // Older tablets send one byte. Anything longer reports what the
-                // tablet actually applied, which is what the dashboard shows.
+            {
+                // DecodeMirrorStatus carries its own version-1 fallback, so the
+                // one-byte-from-an-older-tablet case is handled there rather
+                // than duplicated here.
                 MirrorStatus st;
-                st.state = payload[0];
-                if (payload.size() >= 3) {
-                    st.source = payload[1];
-                    st.profile = payload[2];
+                if (!DecodeMirrorStatus(payload.data(), payload.size(), st)) {
+                    closeReason = "malformed mirror status";
+                    goto done;
                 }
-                if (payload.size() >= 8) {
-                    st.width = uint16_t((payload[3] << 8) | payload[4]);
-                    st.height = uint16_t((payload[5] << 8) | payload[6]);
-                    st.fps = payload[7];
-                }
-                if (payload.size() >= 9) st.quarterTurns = payload[8] & 0x03;
-                m_OnMirrorStatus(st);
+                if (m_OnMirrorStatus) m_OnMirrorStatus(st);
             }
             break;
         case MSG_DISCONNECT:

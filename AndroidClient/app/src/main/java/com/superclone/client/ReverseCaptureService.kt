@@ -51,7 +51,7 @@ class ReverseCaptureService : Service() {
 
     /** What the mirror is currently delivering, for the status the PC believes. */
     val appliedProfile: Int get() = capture?.appliedProfile ?: Protocol.MIRROR_PROFILE_SMOOTH
-    val appliedSource: Int get() = capture?.appliedSource ?: Protocol.MIRROR_SRC_SCREEN
+    val appliedSource: Int get() = capture?.appliedSource ?: ReverseCapture.SOURCE_SCREEN
     val appliedWidth: Int get() = capture?.appliedWidth ?: 0
     val appliedHeight: Int get() = capture?.appliedHeight ?: 0
     val appliedFps: Int get() = capture?.appliedFps ?: 0
@@ -69,7 +69,7 @@ class ReverseCaptureService : Service() {
         resultCode: Int,
         data: Intent,
         mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
-        mirrorSource: Int = Protocol.MIRROR_SRC_SCREEN,
+        mirrorSource: Int = ReverseCapture.SOURCE_SCREEN,
     ): Boolean {
         if (isCapturing) return true
         if (resultCode != Activity.RESULT_OK) return false

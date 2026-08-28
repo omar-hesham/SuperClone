@@ -24,7 +24,7 @@ class ProtocolSession(
     private val identity: PairingIdentity,
     private val isUsb: Boolean,
     private val onVideoFrame: (flags: Int, seq: Long, payload: ByteArray) -> Unit,
-    private val onMirrorRequest: ((action: Int, source: Int, profile: Int) -> Unit)? = null
+    private val onMirrorRequest: ((revision: Int, mode: Int, profile: Int) -> Unit)? = null
 ) {
     private val tag = "SuperClone_Session"
     private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
@@ -127,32 +127,43 @@ class ProtocolSession(
     }
 
     /**
-     * Tablet -> PC: what the mirror is actually doing.
+     * Tablet -> PC: the WHOLE mirror state, not a delta. Re-sending an
+     * unchanged state is a no-op, so a lost or duplicated message costs
+     * nothing and there is no ordering problem to reason about.
      *
-     * The applied source, profile and encoded geometry ride along because the
+     * The applied mode, profile and encoded geometry ride along because the
      * encoder falls back when a profile is unsupported, and a dashboard that
      * echoed the request instead of the result showed a resolution the tablet
      * had never used.
      */
     fun sendMirrorStatus(
-        state: Int,
-        source: Int = Protocol.MIRROR_SRC_SCREEN,
-        profile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
-        width: Int = 0,
-        height: Int = 0,
-        fps: Int = 0,
-        rotation: Int = 0,
+        revision: Int,
+        mode: Int,
+        profile: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        quarterTurns: Int,
+        result: Int,
+        reason: Int,
+        unsolicited: Boolean,
     ) {
-        val payload = byteArrayOf(
-            (if (state != 0) 1 else 0).toByte(),
-            source.toByte(),
-            profile.toByte(),
-            ((width shr 8) and 0xFF).toByte(), (width and 0xFF).toByte(),
-            ((height shr 8) and 0xFF).toByte(), (height and 0xFF).toByte(),
-            (fps and 0xFF).toByte(),
-            // Quarter turns, so one byte covers every angle a sensor can sit at.
-            ((rotation % 360) / 90).toByte(),
-        )
+        val payload = ByteArray(Protocol.MIRROR_STATUS_SIZE)
+        payload[0] = ((revision ushr 24) and 0xFF).toByte()
+        payload[1] = ((revision ushr 16) and 0xFF).toByte()
+        payload[2] = ((revision ushr 8) and 0xFF).toByte()
+        payload[3] = (revision and 0xFF).toByte()
+        payload[4] = mode.toByte()
+        payload[5] = profile.toByte()
+        payload[6] = ((width ushr 8) and 0xFF).toByte()
+        payload[7] = (width and 0xFF).toByte()
+        payload[8] = ((height ushr 8) and 0xFF).toByte()
+        payload[9] = (height and 0xFF).toByte()
+        payload[10] = (fps and 0xFF).toByte()
+        payload[11] = (quarterTurns and 0x03).toByte()
+        payload[12] = result.toByte()
+        payload[13] = reason.toByte()
+        payload[14] = if (unsolicited) 1 else 0
         enqueueControl(buildFrame(Protocol.MSG_MIRROR_STATUS, 0, 0, payload))
     }
 
@@ -202,15 +213,32 @@ class ProtocolSession(
                     Protocol.MSG_PING -> enqueueControl(buildFrame(Protocol.MSG_PONG, 0, 0, payload))
                     Protocol.MSG_PONG -> {}
                     Protocol.MSG_MIRROR_REQUEST -> {
-                        // PC asks the tablet to start/stop reverse mirror. The
-                        // PC never sends MSG_MIRROR_STATUS (the tablet does), so
-                        // a status arriving here is a protocol error.
-                        // A one-byte payload is the old form (1 start / 0 stop);
-                        // anything longer carries the source and profile too.
-                        val action = payload.getOrNull(0)?.toInt() ?: 0
-                        val src = payload.getOrNull(1)?.toInt() ?: Protocol.MIRROR_SRC_SCREEN
-                        val prof = payload.getOrNull(2)?.toInt() ?: Protocol.MIRROR_PROFILE_SMOOTH
-                        onMirrorRequest?.invoke(action, src, prof)
+                        // PC asks the tablet to be in some mode. The PC never
+                        // sends MSG_MIRROR_STATUS (the tablet does), so a status
+                        // arriving here is a protocol error.
+                        // Whole state, every time. A payload shorter than the
+                        // v2 request is an old PC sending its single start/stop
+                        // byte, and is read as such.
+                        val revision: Int
+                        val mode: Int
+                        val profile: Int
+                        if (payload.size < Protocol.MIRROR_REQUEST_SIZE) {
+                            revision = 0
+                            mode = if ((payload.getOrNull(0)?.toInt() ?: 0) != 0) {
+                                Protocol.MIRROR_MODE_REVERSE_SCREEN
+                            } else {
+                                Protocol.MIRROR_MODE_FORWARD
+                            }
+                            profile = Protocol.MIRROR_PROFILE_SMOOTH
+                        } else {
+                            revision = ((payload[0].toInt() and 0xFF) shl 24) or
+                                ((payload[1].toInt() and 0xFF) shl 16) or
+                                ((payload[2].toInt() and 0xFF) shl 8) or
+                                (payload[3].toInt() and 0xFF)
+                            mode = payload[4].toInt() and 0xFF
+                            profile = payload[5].toInt() and 0xFF
+                        }
+                        onMirrorRequest?.invoke(revision, mode, profile)
                     }
                     Protocol.MSG_MIRROR_STATUS -> { close("mirror status received on client"); return }
                     Protocol.MSG_REV_VIDEO_FRAME -> { close("reverse video on forward session"); return }

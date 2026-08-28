@@ -34,6 +34,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="TestMain.cpp" />
+    <!-- TestMain.cpp calls the Encode/Decode functions declared in Protocol.h;
+         they are defined in Protocol.cpp, which no other project reference
+         pulls into this executable, so it is compiled here directly. -->
+    <ClCompile Include="..\Protocol.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

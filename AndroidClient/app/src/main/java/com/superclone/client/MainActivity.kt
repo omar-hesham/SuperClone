@@ -116,7 +116,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // the request arrives, the Allow dialog goes up, and the settings have to
     // survive until the user answers.
     private var pendingMirrorProfile = Protocol.MIRROR_PROFILE_SMOOTH
-    private var pendingMirrorSource = Protocol.MIRROR_SRC_SCREEN
+    private var pendingMirrorSource = ReverseCapture.SOURCE_SCREEN
     // A source change that is waiting on the camera grant, to be applied once
     // the user answers rather than dropped on the floor.
     private var reconfigureAfterPermission = false
@@ -128,14 +128,26 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun reportMirrorStatus(active: Boolean) {
         val service = reverseService
         if (active && service != null) {
+            // revision/result/reason have no source of truth yet - nothing in
+            // this task tracks the PC's requested revision or judges whether a
+            // reconfigure rolled back. 0 / APPLIED / NONE are placeholders for
+            // whichever later task wires a real MirrorTracker in.
+            val mode = when (service.appliedSource) {
+                ReverseCapture.SOURCE_CAMERA_FRONT -> Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA
+                ReverseCapture.SOURCE_CAMERA_BACK -> Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA
+                else -> Protocol.MIRROR_MODE_REVERSE_SCREEN
+            }
             connectionManager?.sendMirrorStatus(
-                1,
-                service.appliedSource,
-                service.appliedProfile,
-                service.appliedWidth,
-                service.appliedHeight,
-                service.appliedFps,
-                service.appliedRotation,
+                revision = 0,
+                mode = mode,
+                profile = service.appliedProfile,
+                width = service.appliedWidth,
+                height = service.appliedHeight,
+                fps = service.appliedFps,
+                quarterTurns = (service.appliedRotation / 90) and 0x03,
+                result = Protocol.MIRROR_RESULT_APPLIED,
+                reason = Protocol.MIRROR_REASON_NONE,
+                unsolicited = true,
             )
         } else {
             connectionManager?.sendMirrorStatus(0)
@@ -426,72 +438,80 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
 
-                override fun onMirrorRequest(action: Int, source: Int, profile: Int) {
+                override fun onMirrorRequest(revision: Int, mode: Int, profile: Int) {
                     // PC -> tablet request. The two paths (this and the on-screen
                     // "Mirror to PC" toggle) are two views of the same state; both
                     // drive the same capture start/stop.
+                    //
+                    // The wire no longer sends a separate start/stop/reconfigure
+                    // action byte: MIRROR_MODE_FORWARD means "not reverse-
+                    // capturing" and the three MIRROR_MODE_REVERSE_* values name
+                    // the source directly. Whether a reverse mode is a fresh
+                    // start or a reconfigure of an already-running mirror is
+                    // still decided from isCapturing, exactly as the old
+                    // RECONFIGURE/START branches already checked internally -
+                    // only the trigger (an explicit action byte) changed, not
+                    // that decision.
                     runOnUiThread {
                         pendingMirrorProfile = profile
+                        if (mode == Protocol.MIRROR_MODE_FORWARD) {
+                            val service = reverseService
+                            if (service?.isCapturing == true) {
+                                prefs.edit().putBoolean("mirror_to_pc", false).apply()
+                                // onCaptureState(false) will report status 0.
+                                service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
+                            } else {
+                                connectionManager?.sendMirrorStatus(0)
+                            }
+                            return@runOnUiThread
+                        }
+
+                        val source = when (mode) {
+                            Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA -> ReverseCapture.SOURCE_CAMERA_FRONT
+                            Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA -> ReverseCapture.SOURCE_CAMERA_BACK
+                            else -> ReverseCapture.SOURCE_SCREEN
+                        }
                         pendingMirrorSource = source
-                        when (action) {
-                            Protocol.MIRROR_RECONFIGURE -> {
-                                // Quality or camera change on a running mirror.
-                                // This used to fall through to the stop branch,
-                                // so choosing a profile killed the mirror and
-                                // asked for consent again.
-                                val service = reverseService
-                                if (service?.isCapturing != true) {
-                                    connectionManager?.sendMirrorStatus(0)
-                                    return@runOnUiThread
-                                }
-                                // Switching to a camera needs the runtime grant
-                                // just as much as starting on one does. Only the
-                                // start path asked for it, so picking a camera on
-                                // a running mirror failed on a missing permission
-                                // and silently rolled back to the screen - the
-                                // dashboard kept saying "screen" and never said
-                                // why. Ask, and apply the change once answered.
-                                if (!ensureCameraPermission()) {
-                                    reconfigureAfterPermission = true
-                                    return@runOnUiThread
-                                }
-                                service.reconfigure(profile, source)
-                                reportMirrorStatus(true)
-                            }
 
-                            Protocol.MIRROR_START -> {
-                                // A start MUST surface the consent dialog
-                                // (mandatory per session on API 31); it cannot
-                                // start silently.
-                                if (reverseService?.isCapturing == true || projectionRequestPending) {
-                                    return@runOnUiThread
-                                }
-                                // Bring the activity forward BEFORE judging
-                                // whether it is resumed. Reporting "stopped"
-                                // because the app happened to be in the
-                                // background made a PC-initiated mirror fail
-                                // for a reason the user could not see.
-                                bringActivityToForeground()
-                                if (!activityResumed) {
-                                    connectionManager?.sendMirrorStatus(0)
-                                    return@runOnUiThread
-                                }
-                                projectionRequestPending = true
-                                updateMirrorUi(false, "Waiting for permission...")
-                                val manager = getSystemService(MediaProjectionManager::class.java)
-                                capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+                        val service = reverseService
+                        if (service?.isCapturing == true) {
+                            // Quality or camera change on a running mirror.
+                            // This used to fall through to the stop branch,
+                            // so choosing a profile killed the mirror and
+                            // asked for consent again.
+                            //
+                            // Switching to a camera needs the runtime grant
+                            // just as much as starting on one does. Only the
+                            // start path asked for it, so picking a camera on
+                            // a running mirror failed on a missing permission
+                            // and silently rolled back to the screen - the
+                            // dashboard kept saying "screen" and never said
+                            // why. Ask, and apply the change once answered.
+                            if (!ensureCameraPermission()) {
+                                reconfigureAfterPermission = true
+                                return@runOnUiThread
                             }
-
-                            else -> {
-                                val service = reverseService
-                                if (service?.isCapturing == true) {
-                                    prefs.edit().putBoolean("mirror_to_pc", false).apply()
-                                    // onCaptureState(false) will report status 0.
-                                    service.stopCapture(Protocol.REV_STOP_USER, "Stopped from PC request")
-                                } else {
-                                    connectionManager?.sendMirrorStatus(0)
-                                }
+                            service.reconfigure(profile, source)
+                            reportMirrorStatus(true)
+                        } else {
+                            // A start MUST surface the consent dialog
+                            // (mandatory per session on API 31); it cannot
+                            // start silently.
+                            if (projectionRequestPending) return@runOnUiThread
+                            // Bring the activity forward BEFORE judging
+                            // whether it is resumed. Reporting "stopped"
+                            // because the app happened to be in the
+                            // background made a PC-initiated mirror fail
+                            // for a reason the user could not see.
+                            bringActivityToForeground()
+                            if (!activityResumed) {
+                                connectionManager?.sendMirrorStatus(0)
+                                return@runOnUiThread
                             }
+                            projectionRequestPending = true
+                            updateMirrorUi(false, "Waiting for permission...")
+                            val manager = getSystemService(MediaProjectionManager::class.java)
+                            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
                         }
                     }
                 }
@@ -908,7 +928,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
      * uses the feature is never prompted.
      */
     private fun ensureCameraPermission(): Boolean {
-        if (pendingMirrorSource == Protocol.MIRROR_SRC_SCREEN) return true
+        if (pendingMirrorSource == ReverseCapture.SOURCE_SCREEN) return true
         val granted = checkSelfPermission(android.Manifest.permission.CAMERA) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!granted) {

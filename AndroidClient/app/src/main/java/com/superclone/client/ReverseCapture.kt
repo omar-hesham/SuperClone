@@ -25,6 +25,18 @@ class ReverseCapture(
     private val onStopped: (String) -> Unit,
     private val context: android.content.Context? = null,
 ) {
+    companion object {
+        // Which physical source to capture from. This used to live in
+        // Protocol.kt as MIRROR_SRC_*, but the wire no longer carries a
+        // separate source byte - MIRROR_MODE_* folds direction and source
+        // into one field (see Protocol.kt). The source concept is still
+        // useful internally (it is what makeSource() dispatches on), so it
+        // moved here rather than disappearing; the values are unchanged.
+        const val SOURCE_SCREEN = 0
+        const val SOURCE_CAMERA_FRONT = 1
+        const val SOURCE_CAMERA_BACK = 2
+    }
+
     private data class AvcLevelLimit(val value: Int, val maxFrameMbs: Int, val maxMbsPerSecond: Int)
     private data class EncoderChoice(
         val name: String,
@@ -68,7 +80,7 @@ class ReverseCapture(
 
     /** The profile and source actually running, for the status the PC believes. */
     @Volatile var appliedProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH; private set
-    @Volatile var appliedSource: Int = Protocol.MIRROR_SRC_SCREEN; private set
+    @Volatile var appliedSource: Int = SOURCE_SCREEN; private set
     @Volatile var appliedWidth: Int = 0; private set
     @Volatile var appliedHeight: Int = 0; private set
     @Volatile var appliedFps: Int = 0; private set
@@ -81,9 +93,9 @@ class ReverseCapture(
     // The camera needs a Context to reach CameraManager. Screen capture does
     // not, so a caller that only ever mirrors the screen can leave it out.
     private fun makeSource(which: Int): ReverseSource? = when (which) {
-        Protocol.MIRROR_SRC_SCREEN ->
+        SOURCE_SCREEN ->
             ScreenSource(projection, metrics.densityDpi, callbackHandler)
-        Protocol.MIRROR_SRC_CAMERA_FRONT, Protocol.MIRROR_SRC_CAMERA_BACK -> {
+        SOURCE_CAMERA_FRONT, SOURCE_CAMERA_BACK -> {
             val ctx = context
             if (ctx == null) {
                 Log.e(tag, "Camera source needs a Context - none was supplied")
@@ -91,7 +103,7 @@ class ReverseCapture(
             } else {
                 CameraSource(
                     ctx,
-                    if (which == Protocol.MIRROR_SRC_CAMERA_FRONT)
+                    if (which == SOURCE_CAMERA_FRONT)
                         android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     else
                         android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK,
@@ -134,7 +146,7 @@ class ReverseCapture(
     /** Returns true only after encoder, callback, and VirtualDisplay are live. */
     fun start(
         mirrorProfile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
-        mirrorSource: Int = Protocol.MIRROR_SRC_SCREEN,
+        mirrorSource: Int = SOURCE_SCREEN,
     ): Boolean {
         if (!running.compareAndSet(false, true)) return false
         stopRequested.set(false)

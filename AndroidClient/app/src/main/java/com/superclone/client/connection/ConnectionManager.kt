@@ -27,7 +27,7 @@ class ConnectionManager(
         fun onState(state: ConnectionState, detail: String)
         fun onConnected(transportName: String, width: Int, height: Int, fps: Int, codec: Int)
         fun onVideoFrame(flags: Int, seq: Long, payload: ByteArray)
-        fun onMirrorRequest(action: Int, source: Int, profile: Int)
+        fun onMirrorRequest(revision: Int, mode: Int, profile: Int)
     }
 
     private val tag = "SuperClone_ConnMgr"
@@ -57,17 +57,25 @@ class ConnectionManager(
         session?.takeIf { it.isAlive }?.sendDisplaySelection(target)
     }
 
+    // Defaults reproduce the old one-argument "stopped, nothing else known"
+    // convenience call: a bare `sendMirrorStatus(revision)` now reports
+    // forward mode, stopped, no reason, unsolicited - same meaning the old
+    // `sendMirrorStatus(0)` carried before the wire format grew a revision
+    // and a result/reason pair.
     fun sendMirrorStatus(
-        state: Int,
-        source: Int = Protocol.MIRROR_SRC_SCREEN,
+        revision: Int,
+        mode: Int = Protocol.MIRROR_MODE_FORWARD,
         profile: Int = Protocol.MIRROR_PROFILE_SMOOTH,
         width: Int = 0,
         height: Int = 0,
         fps: Int = 0,
-        rotation: Int = 0,
+        quarterTurns: Int = 0,
+        result: Int = Protocol.MIRROR_RESULT_STOPPED,
+        reason: Int = Protocol.MIRROR_REASON_NONE,
+        unsolicited: Boolean = true,
     ) {
         session?.takeIf { it.isAlive }
-            ?.sendMirrorStatus(state, source, profile, width, height, fps, rotation)
+            ?.sendMirrorStatus(revision, mode, profile, width, height, fps, quarterTurns, result, reason, unsolicited)
     }
 
     private fun loop() {
@@ -96,7 +104,7 @@ class ConnectionManager(
 
                 val s = ProtocolSession(socket, pairingIdentity, transport.isUsb,
                     onVideoFrame = { flags, seq, payload -> listener.onVideoFrame(flags, seq, payload) },
-                    onMirrorRequest = { a, src, prof -> listener.onMirrorRequest(a, src, prof) })
+                    onMirrorRequest = { rev, mode, prof -> listener.onMirrorRequest(rev, mode, prof) })
                 if (!s.handshake(requestWidth, requestHeight, requestFps)) {
                     s.close("handshake failed")
                     continue
