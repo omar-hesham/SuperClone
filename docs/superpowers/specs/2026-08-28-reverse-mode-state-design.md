@@ -519,10 +519,15 @@ is the point of this section.
 
 A test written from the same formula the code uses proves only that they agree
 with each other. The arithmetic is anchored to reality by one recorded
-measurement first — front camera, tablet held in a stated orientation, whether
-the picture arrived upright — which becomes the fixture the pure tests are
-written against. That measurement is the one thing in this plan that has to
-come from the device before any of this code is written.
+measurement first, and it has now been taken: **back** camera, sensor
+orientation 90, tablet at ROTATION_90 held normally — the picture arrived 180
+degrees over where the textbook preview formula predicted upright. That is the
+fixture the pure tests are written against.
+
+The front camera has **not** been measured. Its expected value is a prediction
+derived from the back-camera anchor, and the tests say so rather than implying
+otherwise. If it proves wrong by eye, it is that expectation that moves — the
+back-camera anchor does not.
 
 **With hardware,** through the on-demand harness:
 
