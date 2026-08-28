@@ -1,5 +1,6 @@
 package com.superclone.client.connection
 
+import android.os.SystemClock
 import android.util.Log
 import com.superclone.client.protocol.PairingIdentity
 import com.superclone.client.protocol.ReverseProtocolSession
@@ -51,6 +52,12 @@ class ReverseConnectionManager(
     val droppedGops: Long get() = session?.droppedGopCount() ?: 0
     val currentGeneration: Int get() = generation
 
+    private companion object {
+        // Long enough that a session which merely handshook and died does not
+        // count as healthy, short enough that a real connection always does.
+        const val HEALTHY_SESSION_MS = 10_000L
+    }
+
     private fun loop() {
         var backoff = 500L
         while (running.get()) {
@@ -65,9 +72,18 @@ class ReverseConnectionManager(
                 session = candidate
                 generation += 1
                 listener?.onSessionStarted(generation)
+                val startedAt = SystemClock.elapsedRealtime()
                 candidate.start()
                 candidate.awaitClosed()
                 session = null
+                // A session that actually ran clears the backoff. Without this
+                // it only ever grew, so a single failure hours into a healthy
+                // connection cost the full eight seconds to come back - the
+                // delay was measuring the whole history rather than the trouble
+                // in front of it.
+                if (SystemClock.elapsedRealtime() - startedAt >= HEALTHY_SESSION_MS) {
+                    backoff = 500L
+                }
                 Log.i("SuperClone_Reverse", "Session ended: ${candidate.closeReason}")
                 listener?.onSessionStopped(candidate.closeReason)
                 break
