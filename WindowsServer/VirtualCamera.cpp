@@ -96,18 +96,35 @@ bool VirtualCamera::LoadModule() {
 
 bool VirtualCamera::Start(UINT width, UINT height, double fps) {
     if (m_Camera && width == m_Width && height == m_Height) return true;
-    Stop();
     if (width == 0 || height == 0) return false;
+    // Creation already failed at this size; do not hammer it once per frame.
+    // A different size is a genuinely new attempt and clears this.
+    if (m_CreateFailedAt.first == width && m_CreateFailedAt.second == height) return false;
+
+    // Release the camera but NOT the module. Start() runs per presented frame,
+    // and unloading here meant a failing create produced a LoadLibrary and a
+    // FreeLibrary sixty times a second. The DLL is small and stays until we do.
+    ReleaseCamera();
     if (!LoadModule()) {
-        std::cout << "[vcam] softcam is not installed - the tablet will not appear "
-                     "as a camera to other applications" << std::endl;
+        // Start() is called for every presented frame, so this has to be said
+        // once and then dropped - otherwise a machine without softcam gets the
+        // same line sixty times a second.
+        if (!m_ReportedMissing) {
+            m_ReportedMissing = true;
+            std::cout << "[vcam] softcam is not installed - the tablet will not appear "
+                         "as a camera to other applications" << std::endl;
+        }
         return false;
     }
     m_Camera = m_Create(int(width), int(height), float(fps));
     if (!m_Camera) {
-        std::cerr << "[vcam] scCreateCamera failed for " << width << "x" << height << std::endl;
+        // Same reasoning as the missing-DLL notice: per-frame caller.
+        m_CreateFailedAt = { width, height };
+        std::cerr << "[vcam] scCreateCamera failed for " << width << "x" << height
+                  << " - not offering a camera" << std::endl;
         return false;
     }
+    m_CreateFailedAt = { 0, 0 };
     m_Width = width;
     m_Height = height;
     m_Rgb.assign(size_t(width) * height * 3, 0);
@@ -116,15 +133,23 @@ bool VirtualCamera::Start(UINT width, UINT height, double fps) {
     return true;
 }
 
-void VirtualCamera::Stop() {
+void VirtualCamera::ReleaseCamera() {
     if (m_Camera && m_Delete) m_Delete(m_Camera);
     m_Camera = nullptr;
+    m_Width = m_Height = 0;
+    m_Rgb.clear();
+}
+
+void VirtualCamera::Stop() {
+    ReleaseCamera();
     if (m_Module) {
         FreeLibrary(m_Module);
         m_Module = nullptr;
+        m_Create = nullptr;
+        m_Delete = nullptr;
+        m_Send = nullptr;
+        m_IsConnected = nullptr;
     }
-    m_Width = m_Height = 0;
-    m_Rgb.clear();
 }
 
 bool VirtualCamera::HasConsumer() const {

@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace superclone {
@@ -46,6 +47,8 @@ public:
 
 private:
     bool LoadModule();
+    // Drops the camera and keeps the module: Start() is a per-frame caller.
+    void ReleaseCamera();
 
     using ScCamera = void*;
     using PfnCreate  = ScCamera (*)(int, int, float);
@@ -62,6 +65,10 @@ private:
 
     UINT m_Width = 0;
     UINT m_Height = 0;
+    // Start() runs per frame, so the "not installed" notice is said once.
+    bool m_ReportedMissing = false;
+    // Size whose creation already failed, so it is not retried every frame.
+    std::pair<UINT, UINT> m_CreateFailedAt{ 0, 0 };
     std::wstring m_ModulePath;
     std::vector<uint8_t> m_Rgb;   // reused every frame; no per-frame allocation
 };
