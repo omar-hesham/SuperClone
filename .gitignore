@@ -12,6 +12,9 @@ AndroidClient/local.properties
 WindowsServer/x64/
 WindowsServer/SuperCloneServer/
 WindowsServer/Tests/x64/
+# MSBuild also writes intermediates under a per-project subdirectory when the
+# test project is built on its own rather than through the solution.
+WindowsServer/Tests/SuperCloneTests/
 WindowsServer/.vs/
 WindowsDriver/x64/
 WindowsDriver/.vs/
