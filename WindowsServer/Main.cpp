@@ -633,6 +633,15 @@ int main(int argc, char* argv[]) {
                     // this while it works, so the timeout means silence rather
                     // than slowness and a consent dialog can stay open.
                     mirrorTracker.progressSeen = true;
+                    // Stage 6 is the tablet saying "alive but my window cannot
+                    // come up - wake me". Plain progress disarms the wake (a
+                    // wake would clear-task a dialog that may be showing);
+                    // this stage is the one case where progress means the
+                    // opposite, so it requests the wake instead. The window
+                    // wait precedes any dialog, so the wake cannot kill one.
+                    if (st.reason == 6 /*MIRROR_STAGE_AWAITING_USER_ACTION*/) {
+                        mirrorTracker.wakeRequested = true;
+                    }
                     Status().SetText(&Status().note, "Waiting for the tablet...");
                     return;
                 case StatusVerdict::ApplyTerminal:
@@ -948,6 +957,11 @@ int main(int argc, char* argv[]) {
             mirrorRequestAnswered = true;
         }
         if (mirrorWakeArmed) {
+            if (mirrorTracker.wakeRequested.exchange(false)) {
+                // The tablet asked explicitly - skip the silence timer.
+                mirrorRequestAnswered = false;
+                mirrorWakeArmedAt = std::chrono::steady_clock::now();
+            }
             if (mirrorRequestAnswered || !Status().mirrorPending.load()) {
                 mirrorWakeArmed = false;
             } else if (std::chrono::steady_clock::now() >= mirrorWakeArmedAt) {

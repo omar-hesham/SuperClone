@@ -134,6 +134,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (!arrived && activityResumed) arrived = true
         if (!arrived) {
             reverseService?.postContinueNotification()
+            // Tell the PC this is a stuck-window wait, not work in progress -
+            // that distinction is what arms its shell-level wake.
+            reverseService?.noteStageAwaitingUserAction()
             arrived = try {
                 latch.await(FOREGROUND_CONTINUE_WAIT_MS, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {

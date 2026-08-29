@@ -330,6 +330,21 @@ class ReverseCaptureService : Service() {
         listener?.onModeProgress(revision, stage, unsolicited)
     }
 
+    /**
+     * The activity's way of changing what the running pulse reports, from
+     * inside a blocking prerequisite wait. Concretely: awaitForeground's
+     * first attempt failing means the system refused to bring the app up -
+     * the process is alive (pulses flow) but the WINDOW cannot appear, and
+     * only the PC's shell-level wake can fix that. Progress alone told the
+     * PC "alive, do not wake"; this stage tells it "alive AND stuck behind
+     * the launcher - wake me". Sent immediately, not waiting for the next
+     * pulse: the user is mid-click and every second reads as a hang.
+     */
+    fun noteStageAwaitingUserAction() {
+        currentStage = Protocol.MIRROR_STAGE_AWAITING_USER_ACTION
+        listener?.onModeProgress(latestRevision, currentStage, latestUnsolicited)
+    }
+
     private fun stopProgress() {
         progressFuture?.cancel(false)
         progressFuture = null

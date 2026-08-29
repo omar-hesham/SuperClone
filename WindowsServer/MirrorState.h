@@ -54,6 +54,11 @@ struct MirrorTracker {
     // honest seconds was declared dead at eight while reporting progress every
     // two. Flag rather than timestamp: the main loop owns the clock.
     std::atomic<bool>     progressSeen{ false };
+    // Set when an InProgress pulse carries stage AWAITING_USER_ACTION - the
+    // tablet's explicit "my window cannot come up, wake me" - consumed by the
+    // main loop to fire the shell wake immediately instead of waiting out the
+    // silence timer (which plain progress pulses would otherwise disarm).
+    std::atomic<bool>     wakeRequested{ false };
 };
 
 enum class StatusVerdict {

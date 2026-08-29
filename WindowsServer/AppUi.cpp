@@ -170,8 +170,8 @@ void DrawStatus(HWND hwnd, HDC dc) {
     // "pending".
     const wchar_t* headline =
         mirrorPending ? (s.desiredMode.load() != MIRROR_MODE_FORWARD
-                              ? L"Starting the mirror…"
-                              : L"Stopping the mirror…")
+                              ? L"Starting the mirror..."
+                              : L"Stopping the mirror...")
                       : (mirroring ? L"Mirroring tablet"
                                    : (!connected ? L"Waiting for the tablet"
                                                  : (paused ? L"Paused" : L"Connected")));
