@@ -401,6 +401,12 @@ int main(int argc, char* argv[]) {
                       << " from a " << captureMgr.Width() << "x" << captureMgr.Height()
                       << " display (GPU scales during BGRA->NV12)" << std::endl;
         }
+        // The window has no other way to tell the three forward profiles
+        // apart. This line is the only place that knows the encoded geometry,
+        // and it has been printing it to a console that the shortcut does not
+        // redirect anywhere - so it has been saying this to nobody.
+        Status().encodeWidth.store(encW);
+        Status().encodeHeight.store(encH);
         if (captureMgr.GetDevice() &&
             encoder.Initialize(captureMgr.GetDevice(), captureMgr.Width(), captureMgr.Height(),
                                encW, encH,
@@ -640,6 +646,9 @@ int main(int argc, char* argv[]) {
     // connection layer once, then follow the StatusBoard every loop pass - a
     // window click lands here within one pass, no encoder rebuild involved.
     int appliedTransportPolicy = Status().transportPolicy.load();
+    // Seeded from the loaded setting so the first apply pass does not announce
+    // a change that did not happen.
+    int appliedQuality = Status().quality.load();
     connectionMgr.SetTransportPolicy(appliedTransportPolicy);
 
     AdbTransportManager adbMgr;
@@ -999,10 +1008,22 @@ int main(int argc, char* argv[]) {
                                      "Could not reach the tablet - nothing changed");
                 }
             }
-            switch (Status().quality.load()) {
+            const int wantQuality = Status().quality.load();
+            switch (wantQuality) {
             case 1:  encodeScale = 0.75; break;
             case 2:  encodeScale = 0.60; break;
             default: encodeScale = 1.00; break;
+            }
+            if (wantQuality != appliedQuality) {
+                appliedQuality = wantQuality;
+                // Acknowledge the click. The rebuild takes a moment and until
+                // it lands the window looks identical, which reads as the
+                // radio having done nothing at all. The next status the
+                // pipeline writes replaces this, so it clears itself.
+                Status().SetText(&Status().note,
+                                 wantQuality == 1 ? "Applying Balanced - rebuilding the encoder"
+                                 : wantQuality == 2 ? "Applying Smooth - rebuilding the encoder"
+                                                    : "Applying Sharp - rebuilding the encoder");
             }
             int want = Status().displayTarget.load();
             if (want > 0) {

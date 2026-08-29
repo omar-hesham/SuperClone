@@ -1,4 +1,5 @@
 #include "ReverseRenderer.h"
+#include "StatusBoard.h"
 
 #include <algorithm>
 #include <iostream>
@@ -505,6 +506,12 @@ bool ReverseRenderer::PresentNv12(
         UpdateWindow(m_Window);
         MoveOffForbiddenMonitor();
         m_Visible = true;
+        // Windows restores this window at whatever size it was last left, and
+        // maximised is a size a user reaches for on a mirror. Maximised on the
+        // display the dashboard sits on, it hides the dashboard completely -
+        // and an outside process cannot raise that window past the foreground
+        // lock, so the dashboard has to raise itself. Ask it to.
+        Status().raiseDashboardOnce.store(true);
     }
 
     // Honest DRM notice: MediaProjection delivers protected content as pure

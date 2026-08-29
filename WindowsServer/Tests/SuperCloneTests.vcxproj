@@ -25,7 +25,11 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- Anchored to this file, not $(SolutionDir): building the project
+           directly leaves SolutionDir pointing at Tests\, so Protocol.h went
+           missing and MSBuild failed while a stale test exe sat next to it,
+           still reporting a pass. -->
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <SubSystem>Console</SubSystem>
     </ClCompile>
     <Link>

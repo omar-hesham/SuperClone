@@ -20,6 +20,18 @@ struct StatusBoard {
     std::atomic<double> revMbits{ 0.0 };
     std::atomic<unsigned> width{ 0 };
     std::atomic<unsigned> height{ 0 };
+    // What the forward encoder was actually built at, which is not the display
+    // size whenever Balanced or Smooth is chosen. Without this the window can
+    // report a quality change only as a bitrate that drifted, and a bitrate
+    // that drifted is indistinguishable from a scene that got simpler - the
+    // reason three visibly different profiles read as "no difference".
+    std::atomic<unsigned> encodeWidth{ 0 };
+    std::atomic<unsigned> encodeHeight{ 0 };
+
+    // Set when a window appears that would cover the dashboard, and consumed
+    // once by the UI thread. Only the owning process can raise its own window
+    // past the foreground lock, so the request has to travel inward like this.
+    std::atomic<bool> raiseDashboardOnce{ false };
 
     // --- UI -> pipeline ---
     // Paused means "keep the session alive but stop sending frames", which is

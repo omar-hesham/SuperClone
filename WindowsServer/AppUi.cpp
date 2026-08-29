@@ -242,32 +242,46 @@ void DrawStatus(HWND hwnd, HDC dc) {
                        s.revFps.load(), s.revMbits.load());
         }
     } else if (connected && !paused) {
-        swprintf_s(buf, L"%.0f fps   %.1f Mbit/s   encode %.1f ms",
-                   s.fps.load(), s.mbits.load(), s.encodeMs.load());
+        // The encoded size belongs here for the same reason it does in the
+        // reverse branch: it is the one number that moves when the quality
+        // radio moves. Sharp/Balanced/Smooth rebuild the pipeline at 1.00,
+        // 0.75 and 0.60 scale, and without the resulting geometry on screen
+        // the only evidence of a change is a bitrate - which drifts on its own
+        // whenever the picture gets busier, so it proves nothing. Omar
+        // reported the three profiles as indistinguishable while they were in
+        // fact 40.3, 17.2 and 12.7 Mbit/s apart.
+        const unsigned ew = s.encodeWidth.load(), eh = s.encodeHeight.load();
+        if (ew && eh) {
+            swprintf_s(buf, L"%.0f fps   %.1f Mbit/s   %u x %u   encode %.1f ms",
+                       s.fps.load(), s.mbits.load(), ew, eh, s.encodeMs.load());
+        } else {
+            swprintf_s(buf, L"%.0f fps   %.1f Mbit/s   encode %.1f ms",
+                       s.fps.load(), s.mbits.load(), s.encodeMs.load());
+        }
     } else {
         swprintf_s(buf, L"-");
     }
     line(L"Live", buf);
 
     SetTextColor(dc, RGB(120, 128, 140));
-    TextOutW(dc, 24, 190, L"TRANSPORT", 9);
-    TextOutW(dc, 24, 244, L"DIRECTION", 9);
-    TextOutW(dc, 24, 298, L"WHAT THE TABLET SENDS", 21);
-    TextOutW(dc, 24, 352, L"MIRROR QUALITY", 14);
-    TextOutW(dc, 24, 406, L"MODE", 4);
-    TextOutW(dc, 24, 460, L"FORWARD QUALITY", 15);
-    TextOutW(dc, 24, 514, L"WHAT THE TABLET SHOWS", 21);
+    TextOutW(dc, 24, 202, L"TRANSPORT", 9);
+    TextOutW(dc, 24, 256, L"DIRECTION", 9);
+    TextOutW(dc, 24, 310, L"WHAT THE TABLET SENDS", 21);
+    TextOutW(dc, 24, 364, L"MIRROR QUALITY", 14);
+    TextOutW(dc, 24, 418, L"MODE", 4);
+    TextOutW(dc, 24, 472, L"FORWARD QUALITY", 15);
+    TextOutW(dc, 24, 526, L"WHAT THE TABLET SHOWS", 21);
 
     const wchar_t* reason = ReasonText(s.appliedReason.load());
     if (reason) {
         SetTextColor(dc, RGB(230, 180, 60));
-        TextOutW(dc, 24, 632, reason, int(wcslen(reason)));
+        TextOutW(dc, 24, 644, reason, int(wcslen(reason)));
     } else {
         const std::string note = s.GetText(&s.note);
         if (!note.empty()) {
             SetTextColor(dc, RGB(150, 158, 172));
             const std::wstring w = Widen(note);
-            TextOutW(dc, 24, 632, w.c_str(), int(w.size()));
+            TextOutW(dc, 24, 644, w.c_str(), int(w.size()));
         }
     }
 }
@@ -292,45 +306,45 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // side via ConnectionManager::SetTransportPolicy. Labeled "Transport"
         // (not "Connection") to avoid clashing with the live status line.
         HWND connAuto = mk(L"BUTTON", L"Auto", BS_AUTORADIOBUTTON | WS_GROUP,
-                            24, 214, 80, 24, kIdConnAuto);
-        mk(L"BUTTON", L"USB", BS_AUTORADIOBUTTON, 108, 214, 70, 24, kIdConnUsb);
-        mk(L"BUTTON", L"Wi-Fi", BS_AUTORADIOBUTTON, 182, 214, 90, 24, kIdConnWifi);
+                            24, 226, 80, 24, kIdConnAuto);
+        mk(L"BUTTON", L"USB", BS_AUTORADIOBUTTON, 108, 226, 70, 24, kIdConnUsb);
+        mk(L"BUTTON", L"Wi-Fi", BS_AUTORADIOBUTTON, 182, 226, 90, 24, kIdConnWifi);
 
         // Direction: which way the mirror flows. PC -> Tablet is the default
         // forward stream (nothing extra to do); Tablet -> PC asks the tablet
         // to start reverse capture, gated by its consent dialog.
         HWND dirToTablet = mk(L"BUTTON", L"PC \u2192 Tablet", BS_AUTORADIOBUTTON | WS_GROUP,
-                              24, 268, 150, 24, kIdDirToTablet);
-        mk(L"BUTTON", L"Tablet \u2192 PC", BS_AUTORADIOBUTTON, 184, 268, 150, 24, kIdDirToPc);
+                              24, 280, 150, 24, kIdDirToTablet);
+        mk(L"BUTTON", L"Tablet \u2192 PC", BS_AUTORADIOBUTTON, 184, 280, 150, 24, kIdDirToPc);
 
         // What the tablet sends back. Screen is the mirror; the two cameras
         // make it a webcam. Same transport, same encoder - only the source
         // feeding the encoder surface changes.
         HWND srcScreen = mk(L"BUTTON", L"Screen", BS_AUTORADIOBUTTON | WS_GROUP,
-                             24, 322, 90, 24, kIdSrcScreen);
-        mk(L"BUTTON", L"Front camera", BS_AUTORADIOBUTTON, 118, 322, 130, 24, kIdSrcFront);
-        mk(L"BUTTON", L"Back camera", BS_AUTORADIOBUTTON, 252, 322, 130, 24, kIdSrcBack);
+                             24, 334, 90, 24, kIdSrcScreen);
+        mk(L"BUTTON", L"Front camera", BS_AUTORADIOBUTTON, 118, 334, 130, 24, kIdSrcFront);
+        mk(L"BUTTON", L"Back camera", BS_AUTORADIOBUTTON, 252, 334, 130, 24, kIdSrcBack);
 
         // Mirror quality. 1080p at 60 is not offered because this tablet's
         // software encoder rejects it outright; "Max fps" asks for whatever it
         // can actually reach at 1080p and the Live line reports the result.
         HWND mq60 = mk(L"BUTTON", L"1280x800 60fps", BS_AUTORADIOBUTTON | WS_GROUP,
-                        24, 376, 150, 24, kIdMq60);
-        mk(L"BUTTON", L"1080p 30fps", BS_AUTORADIOBUTTON, 178, 376, 130, 24, kIdMqSharp);
-        mk(L"BUTTON", L"1080p max fps", BS_AUTORADIOBUTTON, 312, 376, 140, 24, kIdMqMax);
+                        24, 388, 150, 24, kIdMq60);
+        mk(L"BUTTON", L"1080p 30fps", BS_AUTORADIOBUTTON, 178, 388, 130, 24, kIdMqSharp);
+        mk(L"BUTTON", L"1080p max fps", BS_AUTORADIOBUTTON, 312, 388, 140, 24, kIdMqMax);
 
         // Mode: how the FORWARD stream feels while drawing.
         HWND draw = mk(L"BUTTON", L"Drawing", BS_AUTORADIOBUTTON | WS_GROUP,
-                        24, 430, 100, 24, kIdModeDraw);
-        mk(L"BUTTON", L"Viewing", BS_AUTORADIOBUTTON, 132, 430, 100, 24, kIdModeView);
+                        24, 442, 100, 24, kIdModeDraw);
+        mk(L"BUTTON", L"Viewing", BS_AUTORADIOBUTTON, 132, 442, 100, 24, kIdModeView);
 
         HWND sharp = mk(L"BUTTON", L"Sharp", BS_AUTORADIOBUTTON | WS_GROUP,
-                         24, 484, 84, 24, kIdQSharp);
-        mk(L"BUTTON", L"Balanced", BS_AUTORADIOBUTTON, 112, 484, 100, 24, kIdQBalanced);
-        mk(L"BUTTON", L"Smooth", BS_AUTORADIOBUTTON, 216, 484, 90, 24, kIdQSmooth);
+                         24, 496, 84, 24, kIdQSharp);
+        mk(L"BUTTON", L"Balanced", BS_AUTORADIOBUTTON, 112, 496, 100, 24, kIdQBalanced);
+        mk(L"BUTTON", L"Smooth", BS_AUTORADIOBUTTON, 216, 496, 90, 24, kIdQSmooth);
 
         g_Display = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                        24, 538, 400, 200, kIdDisplay);
+                        24, 550, 400, 200, kIdDisplay);
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Drawing display"));
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 1"));
         SendMessageW(g_Display, CB_ADDSTRING, 0, LPARAM(L"Screen 2"));
@@ -372,8 +386,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (void)srcScreen; (void)mq60;
 
         g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
-                      24, 588, 160, 32, kIdPause);
-        mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 588, 130, 32, kIdHide);
+                      24, 600, 160, 32, kIdPause);
+        mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 600, 130, 32, kIdHide);
         AddTray(hwnd);
         SetTimer(hwnd, kTimerId, 500, nullptr);
         return 0;
@@ -475,9 +489,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Just the status block. Invalidating the whole client area repainted
         // the region under every control as well, and the controls then redrew
         // themselves on top - two paints per tick where one was needed.
-        RECT live{ 0, 0, 470, 186 };
+        RECT live{ 0, 0, 470, 198 };
         InvalidateRect(hwnd, &live, FALSE);
         StatusBoard& s = Status();
+        // The mirror window shows itself the moment the first frame decodes,
+        // and if the user has ever maximised it, it covers this window whole.
+        // Omar lost every control that way and read it as the controls being
+        // gone. Raise once, without taking focus: a control panel that cannot
+        // be reached is worse than one that is briefly in the way, and doing
+        // it once rather than every tick leaves the user free to put this
+        // window behind the video deliberately.
+        if (s.raiseDashboardOnce.exchange(false) && IsWindowVisible(hwnd)) {
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         const int target = s.displayTarget.load();
         if (SendMessageW(g_Display, CB_GETCURSEL, 0, 0) != target) {
             SendMessageW(g_Display, CB_SETCURSEL, WPARAM(target), 0);
@@ -499,6 +524,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const bool mirror = applied != MIRROR_MODE_FORWARD;
                 CheckRadioButton(hwnd, kIdDirToTablet, kIdDirToPc,
                                   mirror ? kIdDirToPc : kIdDirToTablet);
+                if (!mirror) {
+                    // Forward: nothing is being sent, so the source row must
+                    // say nothing. Leaving the last camera checked had the
+                    // window claiming a back camera was streaming while the
+                    // direction row said PC -> Tablet - two rows contradicting
+                    // each other, which is exactly what spec Sec7 forbids.
+                    // There is no "none" in a radio group, so clear all three.
+                    CheckDlgButton(hwnd, kIdSrcScreen, BST_UNCHECKED);
+                    CheckDlgButton(hwnd, kIdSrcFront, BST_UNCHECKED);
+                    CheckDlgButton(hwnd, kIdSrcBack, BST_UNCHECKED);
+                }
                 if (mirror) {
                     CheckRadioButton(hwnd, kIdSrcScreen, kIdSrcBack,
                                       applied == MIRROR_MODE_REVERSE_FRONT_CAMERA ? kIdSrcFront
@@ -599,7 +635,7 @@ void AppUi::ThreadMain() {
     HWND hwnd = CreateWindowExW(
         0, kClass, L"SuperClone",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 500, 712,
+        CW_USEDEFAULT, CW_USEDEFAULT, 500, 724,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) { m_Stop.store(true); return; }
 
