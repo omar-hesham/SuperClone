@@ -371,12 +371,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CheckRadioButton(hwnd, kIdQSharp, kIdQSmooth,
                           savedQuality == 1 ? kIdQBalanced
                           : (savedQuality == 2 ? kIdQSmooth : kIdQSharp));
-        // Screen is the neutral default while forward - there is no reverse
-        // source yet, but the row still needs something checked.
-        CheckRadioButton(hwnd, kIdSrcScreen, kIdSrcBack,
-                          savedMirrorMode == MIRROR_MODE_REVERSE_FRONT_CAMERA ? kIdSrcFront
-                          : (savedMirrorMode == MIRROR_MODE_REVERSE_BACK_CAMERA ? kIdSrcBack
-                                                                                : kIdSrcScreen));
+        // Forward sends nothing back, so the row shows nothing. It used to
+        // default to Screen on the reasoning that "the row still needs
+        // something checked" - it does not, and a checked Screen while the
+        // direction reads PC -> Tablet is the window claiming a mirror that
+        // is not running. The timer clears this row on every later move to
+        // Forward; opening straight into Forward has to clear it too, or the
+        // very first thing the window says is untrue.
+        if (savedMirroring) {
+            CheckRadioButton(hwnd, kIdSrcScreen, kIdSrcBack,
+                              savedMirrorMode == MIRROR_MODE_REVERSE_FRONT_CAMERA ? kIdSrcFront
+                              : (savedMirrorMode == MIRROR_MODE_REVERSE_BACK_CAMERA ? kIdSrcBack
+                                                                                    : kIdSrcScreen));
+        }
         const int savedProfile = Status().desiredProfile.load();
         CheckRadioButton(hwnd, kIdMq60, kIdMqMax,
                           savedProfile == MIRROR_PROFILE_SHARP ? kIdMqSharp
