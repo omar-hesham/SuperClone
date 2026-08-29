@@ -184,7 +184,10 @@ class ReverseCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_PREPARE) ensureForeground()
+        when (intent?.action) {
+            ACTION_PREPARE -> ensureForeground()
+            ACTION_KEEPALIVE -> ensureKeepalive()
+        }
         return START_NOT_STICKY
     }
 
@@ -408,10 +411,24 @@ class ReverseCaptureService : Service() {
         setStage(revision, Protocol.MIRROR_STAGE_MOVING_ACTIVITY, unsolicited)
         val placement = requirementsFor(toMode).placement
         if (!movePlacement(placement)) {
-            releaseUnusedProjection()
-            report(revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_ROLLED_BACK,
-                Protocol.MIRROR_REASON_ACTIVITY_UNAVAILABLE, unsolicited)
-            return
+            // Camera modes carry on: the manifest declares the camera
+            // foreground-service type, which is precisely the mechanism that
+            // makes the hardware legal without a visible activity, and
+            // ensureForeground() has already run above. The old hard rollback
+            // here is why switching "sometimes worked": it worked exactly when
+            // the activity happened to be in front already, and the system
+            // refuses to bring a backgrounded app forward on the PC's behalf -
+            // so screen-to-camera failed every time while camera-to-camera
+            // sailed. The camera open below is the real test; if the platform
+            // does refuse a background camera after all, that failure is
+            // reported as the camera's, which is what it would be.
+            if (!isCameraMode(toMode)) {
+                releaseUnusedProjection()
+                report(revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_ROLLED_BACK,
+                    Protocol.MIRROR_REASON_ACTIVITY_UNAVAILABLE, unsolicited)
+                return
+            }
+            android.util.Log.w(tag, "foreground move refused; camera FGS carries the mode")
         }
         if (!stillCurrent(revision)) {
             // Nothing capture-side has been acquired yet, so there is
@@ -684,6 +701,45 @@ class ReverseCaptureService : Service() {
 
     private fun ensureForeground() {
         if (foreground) return
+        ensureChannel()
+        startForeground(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
+        foreground = true
+    }
+
+    /**
+     * Foreground for connectivity alone, declared as such. This tablet
+     * freezes cached background processes outright: the moment the activity
+     * hid in forward mode, the reconnect thread stopped being scheduled, the
+     * PC lost every path to the device, and each dashboard click died with
+     * "could not reach the tablet". A connected-device foreground service is
+     * the honest description of what is being kept alive - a live USB link -
+     * and it is what keeps the process schedulable while the app is behind.
+     * The capture paths still run the full ensureForeground(); this one
+     * never downgrades an existing capture foreground.
+     */
+    private fun ensureKeepalive() {
+        if (foreground) return
+        ensureChannel()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification("Connected to the PC", continueAction = false),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification("Connected to the PC", continueAction = false))
+            }
+            foreground = true
+        } catch (e: Exception) {
+            // Refused (background FGS-start restrictions). The process then
+            // simply keeps today's behavior; the next activity launch tries
+            // again from the foreground, where it is always allowed.
+            android.util.Log.w(tag, "keepalive foreground refused: ${e.message}")
+        }
+    }
+
+    private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(
@@ -693,8 +749,6 @@ class ReverseCaptureService : Service() {
                 ),
             )
         }
-        startForeground(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
-        foreground = true
     }
 
     /**
@@ -757,6 +811,7 @@ class ReverseCaptureService : Service() {
             private set
 
         const val ACTION_PREPARE = "com.superclone.client.PREPARE_REVERSE_CAPTURE"
+        const val ACTION_KEEPALIVE = "com.superclone.client.KEEPALIVE"
         private const val NOTIFICATION_ID = 0x5343
         private const val CHANNEL_ID = "superclone_reverse_capture"
         private const val PROGRESS_PULSE_MS = 2_000L

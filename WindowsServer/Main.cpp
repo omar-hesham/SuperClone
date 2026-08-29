@@ -631,6 +631,7 @@ int main(int argc, char* argv[]) {
                     // Progress on the outstanding request. The tablet repeats
                     // this while it works, so the timeout means silence rather
                     // than slowness and a consent dialog can stay open.
+                    mirrorTracker.progressSeen = true;
                     Status().SetText(&Status().note, "Waiting for the tablet...");
                     return;
                 case StatusVerdict::ApplyTerminal:
@@ -916,6 +917,17 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Progress pulses push the deadline out: the timeout is for a tablet
+        // that went SILENT, and a consent dialog someone is reading is not
+        // silence. Without this, every transition slower than the original 8s
+        // - an activity relaunch, a consent answer, a slow camera - was
+        // declared dead on the PC while succeeding on the device, which is
+        // exactly the "sometimes it works, sometimes nothing happens" Omar
+        // reported: it always worked, and the PC sometimes gave up first.
+        if (Status().mirrorPending.load() && mirrorTracker.progressSeen.exchange(false)) {
+            mirrorRequestDeadline = std::chrono::steady_clock::now()
+                                  + std::chrono::seconds(8);
+        }
         // A request the tablet never answered must not leave the window pending.
         if (Status().mirrorPending.load()
             && std::chrono::steady_clock::now() > mirrorRequestDeadline) {

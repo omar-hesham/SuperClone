@@ -365,6 +365,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             reverseServiceConnection,
             Context.BIND_AUTO_CREATE,
         )
+        // Started, not only bound: a bound-only service dies with its last
+        // binding, and this device freezes cached processes whole - which cut
+        // the PC off the moment the activity hid. The keepalive foreground
+        // (connected-device type) keeps the reconnect thread schedulable.
+        startService(
+            Intent(this, ReverseCaptureService::class.java)
+                .setAction(ReverseCaptureService.ACTION_KEEPALIVE))
         enterImmersiveMode()
         requestHighestRefreshRate()
         surfaceView.holder.addCallback(this)

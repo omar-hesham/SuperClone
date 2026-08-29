@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- The tablet can send its camera to the PC, but a device without one is
          still perfectly useful for screen mirroring and drawing. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -33,6 +34,6 @@
         <service
             android:name=".ReverseCaptureService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|camera" />
+            android:foregroundServiceType="mediaProjection|camera|connectedDevice" />
     </application>
 </manifest>

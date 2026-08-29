@@ -47,6 +47,13 @@ struct MirrorTracker {
     std::atomic<uint32_t> pendingRevision{ 0 };
     std::atomic<uint32_t> highestTerminalRevision{ 0 };
     std::atomic<bool>     hasPending{ false };
+    // Set by the status callback on every ResetTimer verdict, consumed by the
+    // main loop to push the request deadline out. The verdict existed and its
+    // comment promised "the timeout means silence rather than slowness" - but
+    // nothing ever carried it to the deadline, so a transition that took nine
+    // honest seconds was declared dead at eight while reporting progress every
+    // two. Flag rather than timestamp: the main loop owns the clock.
+    std::atomic<bool>     progressSeen{ false };
 };
 
 enum class StatusVerdict {
