@@ -21,6 +21,11 @@ WindowsDriver/.vs/
 *.user
 *.vcxproj.user
 
+# The control agent is compiled with javac/d8 straight into build/, which no
+# other ignore rule covers - its .class and .dex output kept showing up as
+# untracked noise in every git status.
+ControlAgent/build/
+
 # Misc
 *.log
 
