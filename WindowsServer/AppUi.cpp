@@ -68,6 +68,9 @@ int g_LastMirrorRadio = -1;
 // Same idea for the quality radio: only repaint it when the applied profile
 // actually changes, so a fallback corrects the button without fighting a click.
 int g_LastQualityRadio = -1;
+// Whether the previous timer tick saw a mirror request in flight - the
+// falling edge is when the radios must resync unconditionally.
+bool g_LastMirrorPending = false;
 
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return L"";
@@ -525,7 +528,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // the applied mode, so a request that did not happen (or that rolled
         // back to a different mode than asked) rolls the radios back with it
         // instead of leaving the window asserting something untrue.
-        if (!s.mirrorPending.load()) {
+        // Falling edge of a pending request: force the radios to resync even
+        // when the applied mode did not change. A click on Back camera that
+        // times out leaves applied == the mode already shown, so the
+        // change-guard below sees nothing to do - and the dead click stands
+        // checked indefinitely, which is how "Back camera" stayed lit for two
+        // hours over a screen mirror. Resetting the memo makes the next block
+        // re-assert whatever is actually applied.
+        const bool pendingNow = s.mirrorPending.load();
+        if (g_LastMirrorPending && !pendingNow) {
+            g_LastMirrorRadio = -1;
+            g_LastQualityRadio = -1;
+        }
+        g_LastMirrorPending = pendingNow;
+        if (!pendingNow) {
             const int applied = s.appliedMode.load();
             if (applied != g_LastMirrorRadio) {
                 const bool mirror = applied != MIRROR_MODE_FORWARD;

@@ -1,4 +1,5 @@
 #include <iostream>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <atomic>
@@ -25,6 +26,49 @@
 using namespace superclone;
 
 static std::atomic<bool> g_Running = true;
+
+// Everything this program says goes through std::cout, and for three
+// debugging rounds in a row the answer to "what did the server do?" was
+// "nobody knows - it was launched from the shortcut and the console text went
+// nowhere". A tee: every line still reaches the console, and also lands in
+// SuperClone.log beside the exe, truncated on each start so the file is
+// always exactly this run.
+class TeeBuf : public std::streambuf {
+public:
+    TeeBuf(std::streambuf* console, std::streambuf* file)
+        : m_Console(console), m_File(file) {}
+private:
+    int overflow(int c) override {
+        if (c == EOF) return c;
+        // The log must never take the program down with it - a full disk or a
+        // locked file just means the console keeps working alone.
+        if (m_File) m_File->sputc(char(c));
+        return m_Console ? m_Console->sputc(char(c)) : c;
+    }
+    int sync() override {
+        if (m_File) m_File->pubsync();
+        return m_Console ? m_Console->pubsync() : 0;
+    }
+    std::streambuf* m_Console;
+    std::streambuf* m_File;
+};
+
+static std::ofstream g_LogFile;
+static TeeBuf* g_Tee = nullptr;
+
+static void StartLogTee() {
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring path(exePath);
+    const size_t sl = path.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) path = path.substr(0, sl);
+    path += L"\\SuperClone.log";
+    g_LogFile.open(path, std::ios::trunc);
+    if (!g_LogFile.is_open()) return;   // console-only is fine
+    g_Tee = new TeeBuf(std::cout.rdbuf(), g_LogFile.rdbuf());
+    std::cout.rdbuf(g_Tee);
+    std::cerr.rdbuf(g_Tee);
+}
 
 static double PercentileMs(std::vector<uint64_t> samplesUs, double percentile) {
     if (samplesUs.empty()) return 0.0;
@@ -151,6 +195,7 @@ static std::wstring ResolveControlDex() {
 }
 
 int main(int argc, char* argv[]) {
+    StartLogTee();
     bool testPattern = false;
     bool testReverseSink = false;
     unsigned reverseTestSeconds = 600;

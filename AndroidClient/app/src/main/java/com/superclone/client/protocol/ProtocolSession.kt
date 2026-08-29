@@ -391,7 +391,27 @@ class ProtocolSession(
                 writeQueue.remove(stale)
                 if (writeQueue.offer(frame)) return
             }
-            if (neverDrop) writeQueue.put(frame)
+            if (neverDrop) {
+                // Bounded, never put(). put() here once blocked forever - the
+                // server died, the writer wedged in a half-open adb socket,
+                // 256 slots filled, and the next report() froze the service's
+                // transition executor holding this lock. close() does not
+                // interrupt a blocked put(), so the executor stayed dead long
+                // after the session was gone, and every later mode request
+                // from the PC queued silently behind it - dashboard clicks
+                // "did nothing" for two hours. Five seconds is generations of
+                // drain time for a live writer; a queue that cannot take one
+                // control frame in that long has a corpse under it, and the
+                // recovery that works is closing the session so the reconnect
+                // path replaces it.
+                try {
+                    if (!writeQueue.offer(frame, 5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        close("send queue stuck - writer presumed dead")
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
         }
     }
 

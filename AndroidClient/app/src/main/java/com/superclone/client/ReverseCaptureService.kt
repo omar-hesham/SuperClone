@@ -226,6 +226,12 @@ class ReverseCaptureService : Service() {
     val currentRevision: Int get() = latestRevision
 
     fun requestMode(revision: Int, mode: Int, profile: Int, unsolicited: Boolean = false) {
+        // This line is the difference between "the tablet ignored the PC" and
+        // a diagnosable fault. When the transition executor wedged, requests
+        // arrived here and vanished without a trace, and the only observable
+        // fact anywhere was a server-side timeout.
+        android.util.Log.i("SuperClone_Service",
+            "requestMode #$revision mode=$mode profile=$profile unsolicited=$unsolicited")
         latestRevision = revision
         latestMode = mode
         latestProfile = profile
