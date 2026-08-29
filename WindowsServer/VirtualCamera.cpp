@@ -166,13 +166,18 @@ bool VirtualCamera::Publish(ID3D11DeviceContext* context, ID3D11Texture2D* stagi
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context->Map(stagingBgra, 0, D3D11_MAP_READ, 0, &mapped))) return false;
 
-    // softcam takes RGB24 bottom-up, the way a Windows DIB is stored, so the
-    // last source row becomes the first destination row. Byte order needs no
-    // work: DirectShow's "RGB24" is B, G, R per pixel, which is what a BGRA
-    // source already gives us.
+    // Rows go across top-down, exactly as the texture stores them. This loop
+    // used to write bottom-up on the theory that softcam wants a Windows DIB -
+    // it does not: softcam performs the DIB inversion itself, so pre-flipping
+    // here double-flipped, and every consumer (ffmpeg, and so Zoom and the
+    // rest) saw the picture vertically mirrored against the mirror window.
+    // Proven side by side on 2026-08-29: the window and an ffmpeg capture of
+    // the DirectShow filter showed the same scene inverted relative to each
+    // other. Byte order needs no work: DirectShow's "RGB24" is B, G, R per
+    // pixel, which is what a BGRA source already gives us.
     const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
     for (UINT y = 0; y < m_Height; ++y) {
-        const uint8_t* srcRow = src + size_t(m_Height - 1 - y) * mapped.RowPitch;
+        const uint8_t* srcRow = src + size_t(y) * mapped.RowPitch;
         uint8_t* dstRow = m_Rgb.data() + size_t(y) * m_Width * 3;
         for (UINT x = 0; x < m_Width; ++x) {
             dstRow[x * 3 + 0] = srcRow[x * 4 + 0];   // B

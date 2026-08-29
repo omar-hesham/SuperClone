@@ -143,11 +143,15 @@ fun planTransition(fromMode: Int, fromProfile: Int, toMode: Int, toProfile: Int)
 /**
  * Quarter turns the PC must apply to a camera's frames.
  *
- * The familiar Camera2 formulas answer a different question - how to show a
- * preview on the device's own screen - and using them here produced a picture
- * exactly 180 degrees out. This is anchored to that measurement instead: back
- * camera, sensor 90, device at ROTATION_90, correct answer 180 - which is what
- * `sensorOrientation + deviceRotationDegrees` gives.
+ * Both branches are the stock Camera2 corrections, and both are now anchored
+ * to eyes-on-device measurements taken 2026-08-29 at device ROTATION_90:
+ * back (sensor 90) needs 0 turns, front (sensor 270) needs 0 turns. An
+ * earlier note here claimed the opposite for the back camera - that a
+ * measurement demanded sensor PLUS device - and building on that claim
+ * shipped a picture exactly 180 degrees out. When one measurement contradicts
+ * another, the tiebreaker was the virtual-camera path, which ignores this
+ * rotation entirely: its picture was upright while the rotated window was
+ * inverted, so the decoded frame needed no turn.
  *
  * `deviceRotationDegrees` follows the `Display.getRotation()` convention,
  * measured anticlockwise from the device's natural orientation. An
@@ -155,19 +159,29 @@ fun planTransition(fromMode: Int, fromProfile: Int, toMode: Int, toProfile: Int)
  * before it reaches here - changing the source without changing the sense is
  * what made an earlier fix change nothing at all.
  *
- * The front sensor is mirrored, so the reasoning is that it does not just
- * swap which term is subtracted - the whole correction should run the other
- * way. Negating the sum (rather than negating one term of it) is what keeps a
- * diagonal case, sensor and device 180 degrees apart, from landing on the
- * same answer for both cameras: only the sum's sign flip tells them apart.
- *
- * Unlike the back-camera branch above, this is arithmetic consistency, not a
- * device measurement - nobody has held this tablet's front camera up and
- * looked. If it turns out wrong by eye, this branch is what changes; the
- * measured back-camera branch does not.
+ * Only ROTATION_90 has been verified by eye. The other three rotations
+ * follow the standard formulas; if one looks wrong on the device, measure
+ * before touching the arithmetic - this function has now been rewritten from
+ * theory twice, and both times the theory lost.
  */
 fun cameraQuarterTurns(sensorOrientation: Int, deviceRotationDegrees: Int, isFront: Boolean): Int {
-    val sum = (sensorOrientation + deviceRotationDegrees) % 360
-    val degrees = if (isFront) (360 - sum) % 360 else sum
+    // Back camera: sensor MINUS device, the stock Camera2 correction. The
+    // previous sum-based branch was anchored to a measurement of 180 at
+    // (sensor 90, device 90) - and Omar re-measured that exact pose on
+    // 2026-08-29: the sum's 180 turns an already-upright frame upside down,
+    // and 0 is correct. The virtual-camera path settled the argument, because
+    // it ignores this rotation entirely and its picture was the right way up
+    // while the rotated window was inverted: the decoded frame needs no turn
+    // in that pose. Whatever the earlier "measured 180" observed, it was not
+    // this pipeline.
+    //
+    // Front camera: unchanged - negating the whole sum compensates the
+    // sensor's mirror, and Omar confirmed it correct by eye at
+    // (sensor 270, device 90).
+    val degrees = if (isFront) {
+        (360 - (sensorOrientation + deviceRotationDegrees) % 360) % 360
+    } else {
+        (sensorOrientation - deviceRotationDegrees + 360) % 360
+    }
     return (degrees / 90) % 4
 }

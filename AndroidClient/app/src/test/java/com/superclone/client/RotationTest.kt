@@ -4,29 +4,28 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * The back-camera fixture below is a measurement, not a derivation.
+ * Both camera fixtures below are measurements, not derivations.
  *
  * A test written from the same formula the code uses proves only that the two
- * agree. On 2026-08-28, with the back camera (SENSOR_ORIENTATION 90) and the
- * tablet at ROTATION_90 held normally, the picture arrived 180 degrees over
- * while the preview formula asked for 0. That observation is what
- * `the measured case comes out as one half turn` and
- * `turning the tablet the other way up undoes the half turn` are anchored to.
+ * agree, so the anchors are what somebody actually saw on the device:
  *
- * The front-camera case is not that: nobody has held this tablet's front
- * camera up and looked. It is a prediction - the front sensor is mirrored, so
- * whatever correction the back camera needs, the front camera needs the
- * opposite of - carried through the arithmetic and pinned here so a future
- * change can't silently drift from it. If the front camera turns out wrong by
- * eye, `the front-camera case negates the whole correction, not one term of
- * it` is the test whose expected value changes; the back-camera anchor above
- * does not move.
+ * 2026-08-29, device at ROTATION_90, back camera (SENSOR_ORIENTATION 90):
+ * correct answer 0. The previous fixture here pinned 2 to a 2026-08-28
+ * "measurement" of the opposite - and the shipped picture was 180 degrees
+ * over. The tiebreaker between the two contradicting observations was the
+ * virtual-camera path, which applies no rotation at all: its picture was
+ * upright while the rotated window was inverted, so the decoded frame needed
+ * no turn. Whatever the 08-28 session measured, it was not this pipeline.
+ *
+ * Same day, front camera (SENSOR_ORIENTATION 270), same rotation: confirmed
+ * correct by eye at 0 - that one graduated from prediction to measurement
+ * without changing value.
  */
 class RotationTest {
 
     @Test
-    fun `the measured case comes out as one half turn`() {
-        assertEquals(2, cameraQuarterTurns(sensorOrientation = 90, deviceRotationDegrees = 90, isFront = false))
+    fun `the measured back-camera case needs no turn`() {
+        assertEquals(0, cameraQuarterTurns(sensorOrientation = 90, deviceRotationDegrees = 90, isFront = false))
     }
 
     @Test
@@ -35,15 +34,15 @@ class RotationTest {
     }
 
     @Test
-    fun `turning the tablet the other way up undoes the half turn`() {
-        assertEquals(0, cameraQuarterTurns(sensorOrientation = 90, deviceRotationDegrees = 270, isFront = false))
+    fun `turning the tablet the other way up is a half turn from the measured pose`() {
+        // ROTATION_270 is 180 degrees of device from the measured ROTATION_90,
+        // so the correction must differ from the anchor by exactly two quarter
+        // turns. Standard-formula prediction, not yet eyeballed.
+        assertEquals(2, cameraQuarterTurns(sensorOrientation = 90, deviceRotationDegrees = 270, isFront = false))
     }
 
     @Test
-    fun `the front-camera case negates the whole correction, not one term of it`() {
-        // Unverified by eye - see the class doc. This 0 is a prediction from the
-        // mirrored-sensor reasoning, pinned so a change to the arithmetic has to
-        // touch this test deliberately instead of drifting past it unnoticed.
+    fun `the measured front-camera case needs no turn`() {
         assertEquals(0, cameraQuarterTurns(sensorOrientation = 270, deviceRotationDegrees = 90, isFront = true))
     }
 
