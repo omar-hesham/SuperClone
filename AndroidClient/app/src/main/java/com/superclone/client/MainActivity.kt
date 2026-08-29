@@ -165,9 +165,37 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val latch = CountDownLatch(1)
         projectionGranted = false
         projectionLatch = latch
+        // The consent dialog dies instantly (RESULT_CANCELED in ~300ms) when
+        // launched from an activity that is not the focused window - which is
+        // exactly the state during a camera-to-screen switch, where the app
+        // sits behind the launcher and the PC's wake (adb am start) takes a
+        // second to land. So the launch waits for focus first, up to five
+        // seconds, and only then raises the dialog; past the deadline it
+        // launches anyway as a best effort rather than failing unseen.
+        fun tryLaunch(attempt: Int) {
+            if (destroyed || isFinishing) {
+                // A corpse must not launch: a destroyed activity's result
+                // launcher throws, and before the guard existed that throw
+                // evaporated the whole transition with it.
+                latch.countDown()
+                return
+            }
+            if (!window.decorView.hasWindowFocus() && attempt < 20) {
+                window.decorView.postDelayed({ tryLaunch(attempt + 1) }, 250)
+                return
+            }
+            FileLog.log("consent launch attempt=$attempt focused=${window.decorView.hasWindowFocus()}")
+            try {
+                val manager = getSystemService(MediaProjectionManager::class.java)
+                capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+            } catch (e: Exception) {
+                FileLog.log("consent launch threw ${e.javaClass.simpleName}: ${e.message}")
+                latch.countDown()
+            }
+        }
         runOnUiThread {
-            val manager = getSystemService(MediaProjectionManager::class.java)
-            capturePermissionLauncher.launch(manager.createScreenCaptureIntent())
+            FileLog.log("consent launch requested destroyed=$destroyed finishing=$isFinishing")
+            tryLaunch(0)
         }
         try {
             latch.await(PROJECTION_CONSENT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -292,6 +320,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val data = result.data
+        FileLog.log("consent result code=${result.resultCode} hasData=${data != null}")
         if (result.resultCode != Activity.RESULT_OK || data == null) {
             projectionGranted = false
         } else {
@@ -619,7 +648,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         foregroundLatch?.countDown()
         permissionLatch?.countDown()
         projectionLatch?.countDown()
-        reverseService?.setListener(null)
+        reverseService?.let { svc ->
+            // Only clear if the listener is still OURS - the replacement
+            // activity registered its own before this corpse got here.
+            svc.clearListener(reverseServiceListener)
+        }
         if (reverseServiceBound) {
             try { unbindService(reverseServiceConnection) } catch (_: Exception) {}
         }

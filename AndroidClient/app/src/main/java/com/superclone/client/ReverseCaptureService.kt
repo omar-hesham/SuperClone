@@ -152,7 +152,16 @@ class ReverseCaptureService : Service() {
      * transition to report a refusal rather than taking the app down with it.
      */
     fun acceptProjectionConsent(resultCode: Int, data: Intent): Boolean {
+        // Unconditionally, not through ensureForeground's level check:
+        // Android 14 associates a projection grant with a startForeground of
+        // type mediaProjection made AFTER that grant. A service that has been
+        // foreground since an earlier camera mode skipped the re-call - and
+        // getMediaProjection then threw for a consent the user had just
+        // given. Re-declaring the same foreground is free; the association
+        // is the point.
+        foregroundLevel = FgLevel.NONE
         ensureForeground()
+        FileLog.log("acceptProjectionConsent level=$foregroundLevel")
         return try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             pendingFreshProjection = manager.getMediaProjection(resultCode, data)
@@ -162,6 +171,7 @@ class ReverseCaptureService : Service() {
             // accepted as one of the mediaProjection type; anything else means
             // the token was refused. Neither is worth a crash.
             android.util.Log.e("SuperClone_Service", "getMediaProjection refused: ${e.message}")
+            FileLog.log("getMediaProjection refused: ${e.javaClass.simpleName}: ${e.message}")
             pendingFreshProjection = null
             false
         }
@@ -181,6 +191,7 @@ class ReverseCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        FileLog.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -194,6 +205,18 @@ class ReverseCaptureService : Service() {
     fun setListener(value: Listener?) {
         listener = value
         value?.onCaptureState(isCapturing, if (isCapturing) "Mirror active" else "Mirror off")
+    }
+
+    /**
+     * Clears the listener only if it is still [value]. A destroyed activity
+     * calling plain setListener(null) from its onDestroy was wiping out the
+     * listener a NEWLY created activity had just registered - the system
+     * destroys the old instance well after the new one binds, so the last
+     * write always belonged to the corpse, and the service was left running
+     * consent flows against a launcher whose lifecycle was over.
+     */
+    fun clearListener(value: Listener) {
+        if (listener === value) listener = null
     }
 
     // ---- The serialized transition executor -------------------------------
@@ -240,6 +263,7 @@ class ReverseCaptureService : Service() {
         // fact anywhere was a server-side timeout.
         android.util.Log.i("SuperClone_Service",
             "requestMode #$revision mode=$mode profile=$profile unsolicited=$unsolicited")
+        FileLog.log("requestMode #$revision mode=$mode profile=$profile unsolicited=$unsolicited listener=${listener != null}")
         latestRevision = revision
         latestMode = mode
         latestProfile = profile
@@ -265,6 +289,15 @@ class ReverseCaptureService : Service() {
         startProgress(revision, Protocol.MIRROR_REASON_NONE, unsolicited)
         try {
             applyPlan(revision, plan, fromMode, fromProfile, toMode, toProfile, unsolicited)
+        } catch (t: Throwable) {
+            // A transition that dies must still answer. An uncaught throwable
+            // here evaporated on the executor thread: no report, no log, the
+            // PC timing out against a tablet that believed nothing happened.
+            // (Observed concretely: launch() on a destroyed activity's result
+            // launcher throws IllegalStateException.)
+            FileLog.log("transition #$revision threw ${t.javaClass.simpleName}: ${t.message}")
+            report(revision, fromMode, fromProfile, Protocol.MIRROR_RESULT_ROLLED_BACK,
+                Protocol.MIRROR_REASON_ACTIVITY_UNAVAILABLE, unsolicited)
         } finally {
             stopProgress()
         }
@@ -275,6 +308,7 @@ class ReverseCaptureService : Service() {
      *  acquired is either fully live (Applied) or fully released
      *  (RolledBack/Stopped) - see applyPlan. */
     private fun report(revision: Int, mode: Int, profile: Int, result: Int, reason: Int, unsolicited: Boolean) {
+        FileLog.log("report #$revision mode=$mode profile=$profile result=$result reason=$reason listener=${listener != null}")
         appliedMode = mode
         appliedProfile = profile
         listener?.onModeApplied(revision, mode, profile, result, reason, unsolicited)
@@ -341,6 +375,7 @@ class ReverseCaptureService : Service() {
     }
 
     private fun requestUserPrerequisites(mode: Int): Boolean {
+        FileLog.log("prerequisites mode=$mode listener=${listener != null}")
         // Camera permission belongs to the app, not the activity. When it is
         // already granted there is no dialog to raise, so no activity is
         // needed - this is what lets camera switches and quality changes work
@@ -699,10 +734,31 @@ class ReverseCaptureService : Service() {
         super.onDestroy()
     }
 
+    // What kind of foreground this service currently holds. The plain
+    // boolean conflated "foreground at all" with "foreground with the types
+    // capture needs" - and the keepalive (connected-device only) satisfied
+    // the boolean, so ensureForeground() skipped the upgrade and the very
+    // next getMediaProjection threw SecurityException: consent that the user
+    // had just GRANTED was reported to the PC as denied, three milliseconds
+    // apart in the file log.
+    private object FgLevel { const val NONE = 0; const val KEEPALIVE = 1; const val CAPTURE = 2 }
+    @Volatile private var foregroundLevel = FgLevel.NONE
+
     private fun ensureForeground() {
-        if (foreground) return
+        if (foregroundLevel == FgLevel.CAPTURE) return
         ensureChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                buildNotification("Your tablet screen is being captured", continueAction = false),
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification("Your tablet screen is being captured", continueAction = false))
+        }
+        foregroundLevel = FgLevel.CAPTURE
         foreground = true
     }
 
@@ -718,7 +774,7 @@ class ReverseCaptureService : Service() {
      * never downgrades an existing capture foreground.
      */
     private fun ensureKeepalive() {
-        if (foreground) return
+        if (foregroundLevel != FgLevel.NONE) return
         ensureChannel()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -730,6 +786,7 @@ class ReverseCaptureService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification("Connected to the PC", continueAction = false))
             }
+            foregroundLevel = FgLevel.KEEPALIVE
             foreground = true
         } catch (e: Exception) {
             // Refused (background FGS-start restrictions). The process then

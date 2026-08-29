@@ -15,6 +15,7 @@
 #include "ReverseVideoSink.h"
 #include "InputInjector.h"
 #include "Transport/AdbTransportManager.h"
+#include "Transport/AdbProcess.h"
 #include "ControlChannel.h"
 #include "AppUi.h"
 #include "StatusBoard.h"
@@ -867,6 +868,11 @@ int main(int argc, char* argv[]) {
     // A mirror request the tablet has not answered by this point is treated as
     // lost. Without it a request that vanished left the window pending forever.
     auto mirrorRequestDeadline = std::chrono::steady_clock::now();
+    // Conditional wake state: armed on screen/forward requests, disarmed by
+    // any sign of life from the tablet, fired only after true silence.
+    auto mirrorWakeArmedAt = std::chrono::steady_clock::now();
+    bool mirrorWakeArmed = false;
+    bool mirrorRequestAnswered = false;
     // Control-channel start is expensive and can fail repeatedly; these pace it.
     auto controlRetryAt = std::chrono::steady_clock::now();
     int controlFailures = 0;
@@ -927,6 +933,32 @@ int main(int argc, char* argv[]) {
         if (Status().mirrorPending.load() && mirrorTracker.progressSeen.exchange(false)) {
             mirrorRequestDeadline = std::chrono::steady_clock::now()
                                   + std::chrono::seconds(8);
+            // The tablet spoke - it is awake, and a wake now would only
+            // clear-task the very dialog it is showing.
+            mirrorRequestAnswered = true;
+        }
+        if (mirrorWakeArmed) {
+            if (mirrorRequestAnswered || !Status().mirrorPending.load()) {
+                mirrorWakeArmed = false;
+            } else if (std::chrono::steady_clock::now() >= mirrorWakeArmedAt) {
+                mirrorWakeArmed = false;
+                const std::wstring adbPath = adbMgr.AdbPath();
+                if (!adbPath.empty()) {
+                    std::thread([adbPath] {
+                        // Launcher-intent form - what tapping the icon sends.
+                        // The bare component form once spawned a second task
+                        // and the consent result got routed to the wrong
+                        // instance.
+                        RunAdbCommand(adbPath,
+                            L"shell am start -a android.intent.action.MAIN "
+                            L"-c android.intent.category.LAUNCHER "
+                            L"-n com.superclone.client/.MainActivity",
+                            5000, /*captureOutput=*/false);
+                    }).detach();
+                    std::cout << "[mirror] tablet silent for 3s - waking the app"
+                              << std::endl;
+                }
+            }
         }
         // A request the tablet never answered must not leave the window pending.
         if (Status().mirrorPending.load()
@@ -1058,6 +1090,27 @@ int main(int argc, char* argv[]) {
                                           + std::chrono::seconds(8);
                     std::cout << "[mirror] #" << rev << " mode=" << wantMode
                               << " profile=" << int(req.profile) << std::endl;
+                    // Screen capture needs consent and forward needs the
+                    // activity showing - and when the tablet's app process is
+                    // frozen in the background, only shell-uid am start can
+                    // bring it up. But the wake is ARMED, not fired: an
+                    // unconditional wake raced the consent dialog and lost -
+                    // the singleTask launch landed ~1s after the dialog
+                    // opened and cleared the task stack above the activity,
+                    // killing the dialog (HwMagicStackManager: reason=
+                    // clear-task-stack, RESULT_CANCELED in ~250ms). A tablet
+                    // that is awake answers with progress within a second, so
+                    // three seconds of total silence is the real signal that
+                    // the app is frozen and the wake is actually needed.
+                    if (wantMode == MIRROR_MODE_REVERSE_SCREEN
+                        || wantMode == MIRROR_MODE_FORWARD) {
+                        mirrorWakeArmedAt = std::chrono::steady_clock::now()
+                                          + std::chrono::seconds(3);
+                        mirrorWakeArmed = true;
+                        mirrorRequestAnswered = false;
+                    } else {
+                        mirrorWakeArmed = false;
+                    }
                 } else {
                     Status().mirrorPending.store(false);
                     mirrorTracker.hasPending = false;
