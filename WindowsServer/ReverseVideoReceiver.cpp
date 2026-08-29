@@ -71,6 +71,10 @@ bool ReverseVideoReceiver::CreateDecoder() {
     activates[0]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendlyName, &friendlyLength);
     hr = activates[0]->ActivateObject(__uuidof(IMFTransform),
                                       reinterpret_cast<void**>(&m_Decoder));
+    if (SUCCEEDED(hr) && m_Decoder) {
+        m_DecoderActivate = activates[0];
+        m_DecoderActivate->AddRef();
+    }
     for (UINT i = 0; i < count; ++i) activates[i]->Release();
     CoTaskMemFree(activates);
     if (FAILED(hr) || !m_Decoder) {
@@ -106,6 +110,10 @@ bool ReverseVideoReceiver::CreateSoftwareDecoder() {
     }
     hr = activates[0]->ActivateObject(__uuidof(IMFTransform),
                                       reinterpret_cast<void**>(&m_Decoder));
+    if (SUCCEEDED(hr) && m_Decoder) {
+        m_DecoderActivate = activates[0];
+        m_DecoderActivate->AddRef();
+    }
     for (UINT i = 0; i < count; ++i) activates[i]->Release();
     CoTaskMemFree(activates);
     if (FAILED(hr) || !m_Decoder) {
@@ -507,6 +515,11 @@ void ReverseVideoReceiver::Cleanup() {
     ReleaseCom(m_UploadNv12);
     ReleaseCom(m_EventGenerator);
     ReleaseCom(m_Decoder);
+    if (m_DecoderActivate) {
+        m_DecoderActivate->ShutdownObject();
+        m_DecoderActivate->Release();
+        m_DecoderActivate = nullptr;
+    }
     ReleaseCom(m_DeviceManager);
     m_OnFrame = nullptr;
     m_Device = nullptr;

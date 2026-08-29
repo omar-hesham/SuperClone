@@ -32,7 +32,7 @@ not system totals.
 - Hiding the preview measurably drops the server (2.8->1.8% CPU, encode
   engine to zero) on top of the already-measured fps doubling.
 
-## The bad news: the server leaks on every pipeline rebuild
+## The bad news (fixed below): the server leaked on every pipeline rebuild
 
 Working set marched 165 -> 248 -> 317 -> 540 -> 543 -> 565 -> 639 -> 703 MB
 across seven mode/profile switches and never came back down. Private bytes
@@ -40,8 +40,20 @@ told the same story (1.73 -> 2.53 GB committed), which rules out mere cache
 growth. Roughly 60-90 MB is retained per rebuild - a day of normal switching
 would balloon the process into the gigabytes.
 
-Suspects, in order: the encoder/capture teardown on `[settings] rebuilding
-pipeline` (D3D textures or MFT instances not released), the reverse
-decoder's per-session allocations, and the virtual camera's RGB buffer
-recreation. Not investigated yet - this document is the measurement, the
-fix is its own task.
+**Found and fixed the same day.** Two causes:
+
+1. `IMFActivate::ActivateObject` created the encoder (and both decoder
+   paths) and the activates were Released without ever calling
+   `ShutdownObject()` - Media Foundation's contract is that the activation
+   object holds the created MFT's session until ShutdownObject, so every
+   Release-only teardown left the Quick Sync encode session and its driver
+   surface pools alive. That was the 60-90MB.
+2. `settingsChanged = capturePipeline` fired on EVERY dashboard click -
+   mirror source, mirror quality, transport - so even mirror-only clicks
+   tore down and rebuilt the whole forward pipeline, multiplying the leak.
+   Rebuilds are now gated on a real change to quality/mode/display.
+
+After the fix, measured over twenty forced rebuilds (quality toggled ten
+times per round): round one warms caches to ~400MB and round two moves
+**0.5MB total** - a plateau, not a march. Private bytes: 2.53GB before,
+0.42GB after.

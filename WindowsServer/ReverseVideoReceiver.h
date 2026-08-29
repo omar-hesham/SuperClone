@@ -47,6 +47,9 @@ private:
     ID3D11DeviceContext* m_Context = nullptr;     // not owned
     FrameCallback m_OnFrame;
     IMFTransform* m_Decoder = nullptr;
+    // Same MF contract as the encoder: the decoder is shut down through the
+    // activate that created it, or its session leaks per reverse connection.
+    IMFActivate* m_DecoderActivate = nullptr;
     IMFMediaEventGenerator* m_EventGenerator = nullptr;
     IMFDXGIDeviceManager* m_DeviceManager = nullptr;
     UINT m_DeviceResetToken = 0;

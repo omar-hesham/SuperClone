@@ -65,6 +65,12 @@ private:
     void CacheSequenceHeader();
 
     IMFTransform* m_pEncoder = nullptr;
+    // The activation object that created m_pEncoder. MF's contract: an object
+    // created through IMFActivate::ActivateObject is shut down through that
+    // same activate's ShutdownObject - releasing the MFT pointer alone leaves
+    // the driver-side encode session (Quick Sync surface pools, tens of MB)
+    // alive. This was the 60-90MB retained per pipeline rebuild.
+    IMFActivate* m_pActivate = nullptr;
     IMFMediaEventGenerator* m_pEventGen = nullptr;
     struct ICodecAPI* m_CodecApi = nullptr;   // cached; re-querying per keyframe was waste
 

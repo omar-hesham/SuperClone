@@ -696,6 +696,16 @@ int main(int argc, char* argv[]) {
     // Seeded from the loaded setting so the first apply pass does not announce
     // a change that did not happen.
     int appliedQuality = Status().quality.load();
+    // What the running forward pipeline was actually built with. applyRequested
+    // fires for EVERY dashboard click - transport, mirror source, mirror
+    // quality - and settingsChanged used to be set unconditionally, so a
+    // mirror-only click tore down and rebuilt the whole forward capture and
+    // encoder for nothing. With the encoder-session leak, that also meant
+    // every such click cost 60-90MB. Rebuild only when a forward-relevant
+    // setting really moved.
+    int pipelineQuality = Status().quality.load();
+    int pipelineMode = Status().mode.load();
+    int pipelineTarget = Status().displayTarget.load();
     connectionMgr.SetTransportPolicy(appliedTransportPolicy);
 
     AdbTransportManager adbMgr;
@@ -1151,7 +1161,14 @@ int main(int argc, char* argv[]) {
             } else {
                 displayAutoVirtual = true;
             }
-            settingsChanged = capturePipeline;
+            const int wantForwardMode = Status().mode.load();
+            settingsChanged = capturePipeline &&
+                (wantQuality != pipelineQuality
+                 || wantForwardMode != pipelineMode
+                 || want != pipelineTarget);
+            pipelineQuality = wantQuality;
+            pipelineMode = wantForwardMode;
+            pipelineTarget = want;
             settings::Save();
             std::cout << "[settings] applying: quality=" << Status().quality.load()
                       << " mode=" << Status().mode.load()

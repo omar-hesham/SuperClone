@@ -250,8 +250,15 @@ bool Encoder::Initialize(ID3D11Device* pDevice, UINT srcWidth, UINT srcHeight,
             std::cerr << "[encoder] Skipping " << nameA << " (activate failed: 0x"
                       << std::hex << hr << std::dec << ")" << std::endl;
             m_pEncoder = nullptr;
+            // An activate that FAILED may still have partially constructed;
+            // ShutdownObject on it is documented as safe and required.
+            activates[i]->ShutdownObject();
             continue;
         }
+        // Keep the activation object: Cleanup must call ShutdownObject on it,
+        // or the hardware encode session survives every Release we do.
+        m_pActivate = activates[i];
+        m_pActivate->AddRef();
         memcpy(chosenName, nameA, sizeof(chosenName));
     }
     for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
@@ -653,6 +660,15 @@ void Encoder::Cleanup() {
     }
     if (m_EventSignal) { CloseHandle(m_EventSignal); m_EventSignal = nullptr; }
     if (m_CodecApi) { m_CodecApi->Release(); m_CodecApi = nullptr; }
+    if (m_pActivate) {
+        // The half of teardown that was missing. ShutdownObject drops the
+        // activation object's internal reference and shuts the MFT down for
+        // real - without it, seven mode switches marched the working set from
+        // 165MB to 703MB (docs/research/2026-08-29-resource-benchmark.md).
+        m_pActivate->ShutdownObject();
+        m_pActivate->Release();
+        m_pActivate = nullptr;
+    }
     if (m_pDeviceManager) { m_pDeviceManager->Release(); m_pDeviceManager = nullptr; }
     if (m_pContext) { m_pContext->Release(); m_pContext = nullptr; }
 }
