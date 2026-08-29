@@ -385,8 +385,13 @@ void ReverseRenderer::PublishToCamera(ID3D11Texture2D* texture, UINT subresource
                                        UINT sourceWidth, UINT sourceHeight) {
     if (!m_VirtualCamera) return;
     // Sizing the device to the stream means a profile change resizes the camera
-    // too; softcam handles that by recreating, and consumers reopen.
-    if (!m_VirtualCamera->Start(sourceWidth, sourceHeight, 30.0)) return;
+    // too; softcam handles that by recreating, and consumers reopen. The frame
+    // rate is the tablet's real applied rate, not a hardcoded 30: DirectShow
+    // consumers pace their reads by the declared rate, so declaring 30 against
+    // a 60fps stream had Zoom sampling half the frames that arrived.
+    const unsigned appliedFps = Status().appliedFps.load();
+    if (!m_VirtualCamera->Start(sourceWidth, sourceHeight,
+                                 appliedFps >= 20 ? double(appliedFps) : 30.0)) return;
     // Nothing has the camera open, so skip the conversion entirely - this is
     // what keeps the feature free when it is not being used.
     if (!m_VirtualCamera->HasConsumer()) return;
@@ -430,6 +435,22 @@ bool ReverseRenderer::PresentNv12(
         ID3D11Texture2D* texture, UINT subresource, UINT sourceWidth, UINT sourceHeight) {
     if (!texture || !m_Window || !m_BackBuffer || sourceWidth == 0 || sourceHeight == 0 ||
         !EnsureVideoProcessor(sourceWidth, sourceHeight)) return false;
+
+    // Preview off: the frame is still fully consumed - decoded upstream and
+    // published to the virtual camera here - but the window's entire render
+    // path is skipped. With both running, this loop did two video-processor
+    // blits, a present and a DRM scan per frame on top of the camera publish,
+    // and on this machine the two consumers split the rate roughly in half:
+    // Omar measured Zoom slow WITH the preview and excellent without it. One
+    // path or the other must not tax the one being watched.
+    if (!Status().mirrorPreviewVisible.load()) {
+        if (m_Visible) {
+            ShowWindow(m_Window, SW_HIDE);
+            m_Visible = false;
+        }
+        PublishToCamera(texture, subresource, sourceWidth, sourceHeight);
+        return true;
+    }
 
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
     inputDesc.FourCC = 0;

@@ -95,7 +95,12 @@ bool VirtualCamera::LoadModule() {
 }
 
 bool VirtualCamera::Start(UINT width, UINT height, double fps) {
-    if (m_Camera && width == m_Width && height == m_Height) return true;
+    // The rate is part of the camera's identity, same as the size: consumers
+    // pace their reads by what was declared at creation. A 5fps tolerance
+    // keeps the tablet's minor rate wobble (52 vs 55) from recreating the
+    // device - and dropping every consumer - once per status report.
+    if (m_Camera && width == m_Width && height == m_Height &&
+        m_Fps > 0.0 && fps > m_Fps - 5.0 && fps < m_Fps + 5.0) return true;
     if (width == 0 || height == 0) return false;
     // Creation already failed at this size; do not hammer it once per frame.
     // A different size is a genuinely new attempt and clears this.
@@ -127,6 +132,7 @@ bool VirtualCamera::Start(UINT width, UINT height, double fps) {
     m_CreateFailedAt = { 0, 0 };
     m_Width = width;
     m_Height = height;
+    m_Fps = fps;
     m_Rgb.assign(size_t(width) * height * 3, 0);
     std::wcout << L"[vcam] publishing " << width << L"x" << height << L" via "
                << m_ModulePath << std::endl;
@@ -137,6 +143,7 @@ void VirtualCamera::ReleaseCamera() {
     if (m_Camera && m_Delete) m_Delete(m_Camera);
     m_Camera = nullptr;
     m_Width = m_Height = 0;
+    m_Fps = 0.0;
     m_Rgb.clear();
 }
 

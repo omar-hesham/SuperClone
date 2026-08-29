@@ -33,6 +33,13 @@ struct StatusBoard {
     // past the foreground lock, so the request has to travel inward like this.
     std::atomic<bool> raiseDashboardOnce{ false };
 
+    // Whether the tablet-mirror preview window should exist on screen. Off
+    // means the reverse frames go only to the virtual camera: the preview's
+    // whole render path (two video-processor blits, a present, the DRM scan)
+    // is skipped per frame, which is the difference between Zoom getting
+    // every frame and Zoom splitting them with a window nobody is watching.
+    std::atomic<bool> mirrorPreviewVisible{ true };
+
     // --- UI -> pipeline ---
     // Paused means "keep the session alive but stop sending frames", which is
     // what someone actually wants when they step away - not a teardown.

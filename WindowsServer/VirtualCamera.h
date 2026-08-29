@@ -61,6 +61,7 @@ private:
     PfnIsConn m_IsConnected = nullptr;
 
     UINT m_Width = 0;
+    double m_Fps = 0.0;
     UINT m_Height = 0;
     // Start() runs per frame, so the "not installed" notice is said once.
     bool m_ReportedMissing = false;

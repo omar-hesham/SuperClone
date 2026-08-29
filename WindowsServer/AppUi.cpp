@@ -43,6 +43,7 @@ constexpr int kIdDirToTablet = 150;
 constexpr int kIdDirToPc = 151;
 // What the tablet sends back: its screen, or one of its cameras. The camera
 // options turn the tablet into a webcam over the same pipeline.
+constexpr int kIdPreview = 155;
 constexpr int kIdSrcScreen = 160;
 constexpr int kIdSrcFront = 161;
 constexpr int kIdSrcBack = 162;
@@ -71,6 +72,7 @@ int g_LastQualityRadio = -1;
 // Whether the previous timer tick saw a mirror request in flight - the
 // falling edge is when the radios must resync unconditionally.
 bool g_LastMirrorPending = false;
+HWND g_Preview = nullptr;
 
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return L"";
@@ -398,13 +400,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_Pause = mk(L"BUTTON", L"Pause streaming", BS_PUSHBUTTON,
                       24, 600, 160, 32, kIdPause);
         mk(L"BUTTON", L"Hide to tray", BS_PUSHBUTTON, 196, 600, 130, 32, kIdHide);
+        // The mirror preview costs real render work per frame, and with a
+        // virtual-camera consumer open the two roughly halved the rate
+        // between them. This makes the preview a choice instead of a tax.
+        g_Preview = mk(L"BUTTON", L"Hide preview", BS_PUSHBUTTON,
+                        338, 600, 130, 32, kIdPreview);
         AddTray(hwnd);
         SetTimer(hwnd, kTimerId, 500, nullptr);
         return 0;
     }
     case WM_COMMAND: {
         const int id = LOWORD(wp);
-        if (id == kIdPause || id == kMenuPause) {
+        if (id == kIdPreview) {
+            const bool now = !Status().mirrorPreviewVisible.load();
+            Status().mirrorPreviewVisible.store(now);
+            SetWindowTextW(g_Preview, now ? L"Hide preview" : L"Show preview");
+        } else if (id == kIdPause || id == kMenuPause) {
             const bool now = !Status().pauseRequested.load();
             Status().pauseRequested.store(now);
             SetWindowTextW(g_Pause, now ? L"Resume streaming" : L"Pause streaming");
