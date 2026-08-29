@@ -526,7 +526,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     // means and serializes it on its own transition executor;
                     // this only forwards - see ReverseCaptureService.applyPlan
                     // for the state machine this used to hold inline.
-                    reverseService?.requestMode(revision, mode, profile)
+                    //
+                    // The singleton fallback matters on this tablet: the
+                    // system destroys the backgrounded activity while this
+                    // ConnectionManager (owned by the destroyed instance)
+                    // keeps the session alive - and onDestroy nulled the
+                    // binder reference, so requests bounced as "activity
+                    // unavailable" while the service ran on regardless.
+                    (reverseService ?: ReverseCaptureService.instance)
+                        ?.requestMode(revision, mode, profile)
                         ?: connectionManager?.sendMirrorStatus(
                             revision, Protocol.MIRROR_MODE_FORWARD,
                             profile, 0, 0, 0, 0,

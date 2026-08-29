@@ -178,6 +178,11 @@ class ReverseCaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_PREPARE) ensureForeground()
         return START_NOT_STICKY
@@ -296,8 +301,55 @@ class ReverseCaptureService : Service() {
     private fun isCameraMode(mode: Int) =
         mode == Protocol.MIRROR_MODE_REVERSE_FRONT_CAMERA || mode == Protocol.MIRROR_MODE_REVERSE_BACK_CAMERA
 
-    private fun movePlacement(placement: Placement): Boolean = listener?.movePlacement(placement) ?: false
-    private fun requestUserPrerequisites(mode: Int): Boolean = listener?.requestUserPrerequisites(mode) ?: false
+    /**
+     * Best effort at getting an activity back when the system has destroyed
+     * it. The relaunch is refused on stock Android (background activity
+     * starts) more often than granted; the poll then just times out and the
+     * caller falls back rather than hanging. Runs on the transition executor,
+     * never the main thread.
+     */
+    private fun awaitRebindListener(timeoutMs: Long): Listener? {
+        listener?.let { return it }
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            android.util.Log.w(tag, "activity relaunch refused: ${e.message}")
+        }
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            listener?.let { return it }
+            Thread.sleep(100)
+        }
+        return listener
+    }
+
+    private fun movePlacement(placement: Placement): Boolean {
+        val l = listener ?: awaitRebindListener(4_000)
+        if (l != null) return l.movePlacement(placement)
+        // No activity exists. BACKGROUND is trivially satisfied - a destroyed
+        // activity is as backgrounded as an app gets. FOREGROUND is best
+        // effort: the manifest's camera foreground-service type makes the
+        // camera legal without a visible activity, so a transition that
+        // wanted the window in front still deserves its try at the hardware
+        // rather than a rollback over a window nobody is looking at.
+        return true
+    }
+
+    private fun requestUserPrerequisites(mode: Int): Boolean {
+        // Camera permission belongs to the app, not the activity. When it is
+        // already granted there is no dialog to raise, so no activity is
+        // needed - this is what lets camera switches and quality changes work
+        // after the system has trimmed the UI.
+        if (isCameraMode(mode) &&
+            checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            return true
+        }
+        val l = listener ?: awaitRebindListener(4_000) ?: return false
+        return l.requestUserPrerequisites(mode)
+    }
 
     /**
      * Applies one transition. Follows spec Sec4's sequence: satisfy what the
@@ -619,6 +671,7 @@ class ReverseCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         listener = null
         capture?.stop(Protocol.REV_STOP_ACTIVITY, "Capture service destroyed")
         capture = null
@@ -691,6 +744,18 @@ class ReverseCaptureService : Service() {
     }
 
     companion object {
+        /**
+         * The running service, reachable without a binder. Huawei destroys
+         * backgrounded activities freely while leaving the process and this
+         * service alive; the destroyed activity's ConnectionManager keeps
+         * carrying the session, but its binder reference was nulled in its
+         * onDestroy - so every mirror request it relayed bounced off a null
+         * and the PC was told "activity unavailable" about a service that
+         * was running the whole time. Same-process singleton; no IPC.
+         */
+        @Volatile var instance: ReverseCaptureService? = null
+            private set
+
         const val ACTION_PREPARE = "com.superclone.client.PREPARE_REVERSE_CAPTURE"
         private const val NOTIFICATION_ID = 0x5343
         private const val CHANNEL_ID = "superclone_reverse_capture"
